@@ -38,34 +38,116 @@ public final class LSPatchBridge implements IXposedHookZygoteInit, IXposedHookLo
         }
     }
 
+    /**
+     * 内置补丁（NPatch / LSPatch）不需要 LSPosed 的「作用域勾选」，模块被注入宿主
+     * <em>所有</em>进程。所以这里不能像早期版本那样只放行主进程——否则
+     * {@code com.huawei.health:DaemonService}（通知监听、实况窗下发）与
+     * {@code :PhoneService}（勿扰/闹钟联动）永远不会被挂载，内置版就只能做界面精简。
+     */
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (lpparam == null || lpparam.packageName == null) return;
         if (!DetailTrimModule.HOST.equals(lpparam.packageName)) return;
         String proc = lpparam.processName != null ? lpparam.processName : lpparam.packageName;
-        if (!DetailTrimModule.HOST.equals(proc)) return;
+        // 隔离进程（app_zygote 派生的 webview/sandbox 等）没有 Application，跳过。
+        if (isIsolatedProcess()) return;
 
         try {
             DiagLogger.markFramework("LSPatch / XposedBridge Embedded");
             LegacyXposedAdapter adapter = new LegacyXposedAdapter(modulePath, lpparam.appInfo);
-            DetailTrimModule trimModule = new DetailTrimModule();
-            trimModule.attachFramework(adapter, () -> {});
-            trimModule.onModuleLoaded(new XposedModuleInterface.ModuleLoadedParam() {
-                @Override public boolean isSystemServer() { return false; }
-                @Override public String getProcessName() { return proc; }
-            });
-            trimModule.onPackageReady(new XposedModuleInterface.PackageReadyParam() {
-                @Override public ClassLoader getClassLoader() { return lpparam.classLoader; }
-                @Override public AppComponentFactory getAppComponentFactory() { return null; }
-                @Override public String getPackageName() { return lpparam.packageName; }
-                @Override public ApplicationInfo getApplicationInfo() { return lpparam.appInfo; }
-                @Override public boolean isFirstPackage() { return true; }
-                @Override public ClassLoader getDefaultClassLoader() { return lpparam.classLoader; }
-            });
-            Log.i(DetailTrimModule.TAG, "LSPatch embedded bridge dispatched for " + lpparam.packageName);
+            LinkageDiagnostics.install(adapter, proc);
+            EmbeddedParam param = new EmbeddedParam(lpparam, proc);
+
+            if (DetailTrimModule.HOST.equals(proc)) {
+                DetailTrimModule trimModule = new DetailTrimModule();
+                trimModule.attachFramework(adapter, () -> {});
+                trimModule.onModuleLoaded(new EmbeddedProcess(proc));
+                trimModule.onPackageReady(param);
+                Log.i(DetailTrimModule.TAG,
+                        "LSPatch embedded trim engine dispatched for " + proc);
+            }
+            installLinkageBridges(adapter, param, proc);
         } catch (Throwable t) {
             Log.e(DetailTrimModule.TAG, "LSPatch bridge init failed", t);
         }
+    }
+
+    /**
+     * 按宿主进程名分发手表联动桥。进程名与 LSPosed 路径下
+     * {@code UnifiedModule.onPackageReady} 的判定保持一致，只是不再依赖作用域勾选。
+     */
+    private static void installLinkageBridges(XposedInterface framework,
+                                              XposedModuleInterface.PackageReadyParam param,
+                                              String proc) {
+        final String daemon = DetailTrimModule.HOST + ":DaemonService";
+        final String phone = DetailTrimModule.HOST + ":PhoneService";
+        if (daemon.equals(proc)) {
+            try {
+                dev.wristkit.wristlive.WristLiveBridge live =
+                        new dev.wristkit.wristlive.WristLiveBridge();
+                live.attachFramework(framework, () -> {});
+                live.onModuleLoaded(new EmbeddedProcess(proc));
+                live.onPackageReady(param);
+                Log.i(DetailTrimModule.TAG, "LSPatch embedded live bridge dispatched for " + proc);
+            } catch (Throwable error) {
+                LinkageDiagnostics.failure("LIVE_HOOK_FAILED", error);
+                Log.w(DetailTrimModule.TAG, "Live bridge unavailable in " + proc, error);
+            }
+        }
+        boolean hostOrPhone = DetailTrimModule.HOST.equals(proc) || phone.equals(proc);
+        if (hostOrPhone && PlatformProfile.supportsDndLinkage()) {
+            try {
+                dev.wristkit.wristlive.DndSyncBridge dnd =
+                        new dev.wristkit.wristlive.DndSyncBridge();
+                dnd.attachFramework(framework, () -> {});
+                dnd.onModuleLoaded(new EmbeddedProcess(proc));
+                dnd.onPackageReady(param);
+                Log.i(DetailTrimModule.TAG, "LSPatch embedded dnd bridge dispatched for " + proc);
+            } catch (Throwable error) {
+                LinkageDiagnostics.failure("DND_HOOK_FAILED", error);
+                Log.w(DetailTrimModule.TAG, "DND bridge unavailable in " + proc, error);
+            }
+        }
+    }
+
+    /** 与 LSPatch 的 {@code LSPApplication#isIsolated} 同判据：uid 落在 90000+ 段。 */
+    private static boolean isIsolatedProcess() {
+        return (android.os.Process.myUid() % 100000) >= 90000;
+    }
+
+    private static final class EmbeddedParam
+            implements XposedModuleInterface.PackageReadyParam {
+        private final XC_LoadPackage.LoadPackageParam source;
+        private final String process;
+
+        EmbeddedParam(XC_LoadPackage.LoadPackageParam source, String process) {
+            this.source = source;
+            this.process = process;
+        }
+
+        @Override public ClassLoader getClassLoader() { return source.classLoader; }
+        @Override public AppComponentFactory getAppComponentFactory() { return null; }
+        @Override public String getPackageName() { return source.packageName; }
+        @Override public ApplicationInfo getApplicationInfo() { return source.appInfo; }
+        @Override public boolean isFirstPackage() { return true; }
+        @Override public ClassLoader getDefaultClassLoader() { return source.classLoader; }
+
+        @Override
+        public String toString() {
+            return "EmbeddedParam{" + source.packageName + "/" + process + "}";
+        }
+    }
+
+    private static final class EmbeddedProcess
+            implements XposedModuleInterface.ModuleLoadedParam {
+        private final String process;
+
+        EmbeddedProcess(String process) {
+            this.process = process;
+        }
+
+        @Override public boolean isSystemServer() { return false; }
+        @Override public String getProcessName() { return process; }
     }
 
     private static final class LegacyXposedAdapter implements XposedInterface {
