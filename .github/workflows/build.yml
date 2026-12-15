@@ -1,0 +1,65 @@
+name: Build WristKit
+
+# 腕刻（WristKit）内置补丁（免 Root）编译验证。
+# ubuntu-latest 已预装 Android SDK 且许可已接受；不装 android-actions/setup-android
+# （它要装的 "tools" 包已被移除，会让 sdkmanager exit 1）。
+
+on:
+  push:
+    paths:
+      - 'unified-app/**'
+      - '.github/workflows/build.yml'
+  pull_request:
+    paths:
+      - 'unified-app/**'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: unified-app
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Show SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms" || true
+          java -version
+          gradle --version | head -n 12
+
+      - name: Generate gradlew
+        run: gradle wrapper --gradle-version=8.14.3
+
+      # 先编 debug：不做 R8，Kotlin/Java 签名不匹配等编译错误最先暴露。
+      - name: Assemble Debug
+        run: ./gradlew :app:assembleDebug --stacktrace --no-daemon
+
+      # 再编 release + embeddedOnly：打包排除 META-INF/xposed/**，
+      # 只留 assets/xposed_init -> dev.wristkit.LSPatchBridge，供 NPatch 内置补丁使用。
+      - name: Assemble Release (embeddedOnly)
+        run: ./gradlew :app:assembleRelease -PembeddedOnly=true --stacktrace --no-daemon
+
+      - name: Collect APKs
+        if: always()
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          find app/build/outputs -name '*.apk' -print -exec cp {} "$GITHUB_WORKSPACE/artifacts/" \; || true
+          ls -l "$GITHUB_WORKSPACE/artifacts" || true
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: wristkit-apk
+          path: artifacts/*.apk
+          if-no-files-found: warn
+          retention-days: 14
