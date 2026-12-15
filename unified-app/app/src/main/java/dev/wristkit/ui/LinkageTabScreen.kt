@@ -67,8 +67,10 @@ internal fun LinkageTabScreen(
     var selectedSubTab by remember { mutableIntStateOf(0) }
     var enabled by remember { mutableStateOf(SourceSettings.isLinkageEnabled(context)) }
     var showBeta by remember { mutableStateOf(false) }
-    val canEnable = !state.inProcessMode && !state.loading && state.rootAvailable
-        && state.hostInstalled && state.lsposed.isCoreReady && SourceSettings.isSupportedPhone()
+    // 内置补丁（NPatch/LSPatch 重签名宿主）场景不需要 Root，也不需要 LSPosed 作用域：
+    // 模块已被注入宿主的全部进程，依赖图直接成立。只保留「宿主存在 + 平台支持」两个必要条件。
+    val canEnable = !state.loading && state.hostInstalled && SourceSettings.isSupportedPhone() &&
+        (state.inProcessMode || (state.rootAvailable && state.lsposed.isCoreReady))
     // 勿扰联动与闹钟联动仅小米系提供：OPPO 系实测无法可靠实现，入口直接隐藏。
     val showDnd = remember { PlatformProfile.supportsDndLinkage() }
     val showAlarm = remember { PlatformProfile.supportsAlarmLinkage() }
@@ -90,9 +92,15 @@ internal fun LinkageTabScreen(
                 SuperSwitch(
                     title = "手表联动总开关",
                     summary = when {
-                        state.inProcessMode -> "内置版仅提供界面精简"
                         !SourceSettings.isSupportedPhone() -> "仅支持小米系与 ColorOS 系手机"
-                        state.loading -> "正在检查 Root 权限"
+                        state.loading -> "正在检查运行环境"
+                        state.inProcessMode -> if (!state.hostInstalled) {
+                            "未检测到宿主，请先在运动健康内打开腕刻"
+                        } else if (!enabled) {
+                            "内置版已就绪，开启前请阅读 Beta 使用说明"
+                        } else {
+                            "已开启 Beta，可分别设置下方功能"
+                        }
                         !state.rootAvailable -> "请授予 Root 权限"
                         !state.hostInstalled || !state.lsposed.isCoreReady -> "请安装华为运动健康并配置 LSPosed 作用域"
                         !enabled -> "默认关闭，开启前请阅读 Beta 使用说明"
@@ -129,6 +137,7 @@ internal fun LinkageTabScreen(
 
         LinkageBetaDialog(
             show = showBeta && canEnable,
+            embeddedHint = state.inProcessMode,
             onCancel = { showBeta = false },
             onConfirm = {
                 if (canEnable) {
@@ -142,7 +151,12 @@ internal fun LinkageTabScreen(
 }
 
 @Composable
-private fun LinkageBetaDialog(show: Boolean, onCancel: () -> Unit, onConfirm: () -> Unit) {
+private fun LinkageBetaDialog(
+    show: Boolean,
+    embeddedHint: Boolean = false,
+    onCancel: () -> Unit,
+    onConfirm: () -> Unit
+) {
     var remaining by remember(show) { mutableIntStateOf(10) }
     LaunchedEffect(show) {
         if (!show) return@LaunchedEffect
@@ -157,10 +171,18 @@ private fun LinkageBetaDialog(show: Boolean, onCancel: () -> Unit, onConfirm: ()
         Text("手表联动 Beta", style = MiuixTheme.textStyles.title3, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(12.dp))
         Text(
-            text = "仅供尝鲜。需要已 Root 且框架可用的小米系（HyperOS）或 ColorOS 系（OPPO / OnePlus / realme）手机，" +
-                "并通过 LSPosed 启用模块。当前在 FIT 5 Pro 上验证。\n\n" +
-                "• 需要开启华为运动健康的通知使用权。\n" +
-                "• 勿扰联动与闹钟联动目前仅小米系提供，OPPO 系不展示对应入口。",
+            text = if (embeddedHint) {
+                "仅供尝鲜。当前为内置补丁版（腕刻已打包进华为运动健康），无需 Root、无需 LSPosed。" +
+                    "当前在 FIT 5 Pro + ColorOS 上验证。\n\n" +
+                    "• 需要开启华为运动健康的通知使用权（设置 → 通知与状态栏 → 通知使用权）。\n" +
+                    "• 无 Root 时实况窗正文取自通知自带文案；倒计时/进度依赖 app 是否写入通知。\n" +
+                    "• 勿扰联动与闹钟联动目前仅小米系提供，OPPO 系不展示对应入口。"
+            } else {
+                "仅供尝鲜。需要已 Root 且框架可用的小米系（HyperOS）或 ColorOS 系（OPPO / OnePlus / realme）手机，" +
+                    "并通过 LSPosed 启用模块。当前在 FIT 5 Pro 上验证。\n\n" +
+                    "• 需要开启华为运动健康的通知使用权。\n" +
+                    "• 勿扰联动与闹钟联动目前仅小米系提供，OPPO 系不展示对应入口。"
+            },
             style = MiuixTheme.textStyles.body2,
             modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())
         )

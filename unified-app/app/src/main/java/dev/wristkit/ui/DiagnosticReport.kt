@@ -136,10 +136,12 @@ internal fun formatDiagnosticReport(
     return formatReportWithSettings(
         state, snapshot, now,
         supported = Source.isSupportedPhone(),
-        linkageEnabled = !state.inProcessMode && Source.isLinkageEnabled(context),
-        calendarEnabled = !state.inProcessMode && Source.isCalendarAlarmEnabled(context),
-        dndEnabled = !state.inProcessMode && Source.getDndMode(context) != Source.DND_OFF,
-        liveEnabled = !state.inProcessMode && Source.isLiveEnabled(context),
+        // 内置补丁版（inProcessMode）同样是在宿主进程内跑完整链路，配置读写与开关
+        // 都走宿主自己的 SharedPreferences，所以不能再整体当成「关闭」。
+        linkageEnabled = Source.isLinkageEnabled(context),
+        calendarEnabled = Source.isCalendarAlarmEnabled(context),
+        dndEnabled = Source.getDndMode(context) != Source.DND_OFF,
+        liveEnabled = Source.isLiveEnabled(context),
         sdk = android.os.Build.VERSION.SDK_INT,
         brand = android.os.Build.BRAND,
         userId = android.os.Process.myUid() / 100000
@@ -168,7 +170,7 @@ private fun formatReportWithSettings(
     val clockCapture = current.lastOrNull {
         it.code in setOf("CLOCK_CAPTURED", "CLOCK_RECEIVED", "CLOCK_CAPTURE_FAILED", "CLOCK_LINKAGE_BLOCKED")
     }
-    val linksUsable = supported && linkageEnabled && state.rootAvailable
+    val linksUsable = supported && linkageEnabled && (state.inProcessMode || state.rootAvailable)
     val dateFormat = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
     fun has(code: String) = processEvents.any { it.code == code }
     // 平台措辞：小米=超级岛/通知管理，ColorOS=流体云/系统界面。
@@ -203,7 +205,6 @@ private fun formatReportWithSettings(
     when {
         state.inProcessMode && InAppMiuixHost.isLsposedHost() ->
             appendLine("手表联动 · 当前在宿主内设置，请打开独立腕刻导出完整报告。")
-        state.inProcessMode -> appendLine("手表联动 · LSPatch 内置版仅提供界面精简。")
         !supported -> appendLine("手表联动 · 系统上报品牌和厂商不在小米联动范围。")
         !linkageEnabled -> appendLine("手表联动 · 总开关关闭，进入联动页开启。")
         !linksUsable -> appendLine("手表联动 · 助手缺少 Root，无法核实联动进程及作用域。")
