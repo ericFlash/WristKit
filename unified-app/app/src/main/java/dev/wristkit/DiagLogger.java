@@ -24,6 +24,16 @@ public final class DiagLogger {
 
     private static final ArrayDeque<String> BUFFER = new ArrayDeque<>(MAX_MEM_LINES);
     private static volatile File logFile;
+    /**
+     * 镜像日志：{@code /sdcard/Android/media/com.huawei.health/wristkit/diagnostic.log}。
+     *
+     * <p>宿主的 {@code no_backup} 目录要 root 或 adb 才能读，而内置补丁版一旦启动就崩，
+     * 用户连腕刻界面都进不去，「导出诊断报告」也就无从谈起。{@code Android/media/<包名>}
+     * 是应用自己的外部媒体目录（NPatch 自己也把日志写在这里），无需任何权限即可写，
+     * 且用手机上的文件管理器或数据线就能直接看到。
+     */
+    private static volatile File mirrorFile;
+    private static volatile boolean safeMode;
     private static volatile String entryFramework = "Unknown";
 
     private DiagLogger() {}
@@ -48,14 +58,43 @@ public final class DiagLogger {
                 f.renameTo(old);
             }
             logFile = f;
+            mirrorFile = openMirror(app);
             String header = "=== Session Start | host=" + hostVersionName + " (" + hostVersion + ")"
                     + " | framework=" + entryFramework
                     + " | sdk=" + Build.VERSION.SDK_INT
                     + " (" + Build.VERSION.RELEASE + ")"
                     + " | abi=" + (Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "unknown")
+                    + " | pid=" + android.os.Process.myPid()
                     + " ===";
-            appendLineLocked(formatLine("BOOT", header));
+            // init 之前的记录只进了内存环形缓冲（markFramework 在模块加载时就会调用），
+            // 落盘时补写回去，否则「框架识别」这类最早期的线索永远拿不到。
+            StringBuilder replay = new StringBuilder();
+            for (String line : BUFFER) replay.append(line).append('\n');
+            appendLineLocked(formatLine("BOOT", header) + (replay.length() == 0 ? "" : "\n" + replay));
         } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 打开外部媒体镜像日志。放 {@code Android/media/<宿主包名>/wristkit/} 下，
+     * 免权限、可用文件管理器直接查看——宿主启动即崩时这是唯一能拿到的现场。
+     */
+    private static File openMirror(Application app) {
+        try {
+            File root = app.getExternalMediaDirs() != null && app.getExternalMediaDirs().length > 0
+                    ? app.getExternalMediaDirs()[0] : null;
+            if (root == null) return null;
+            File dir = new File(root, "wristkit");
+            if (!dir.isDirectory() && !dir.mkdirs()) return null;
+            File f = new File(dir, "diagnostic.log");
+            if (f.isFile() && f.length() > MAX_FILE_BYTES) {
+                File old = new File(dir, "diagnostic.prev.log");
+                if (old.exists()) old.delete();
+                f.renameTo(old);
+            }
+            return f;
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -78,12 +117,27 @@ public final class DiagLogger {
     }
 
     private static void appendLineLocked(String line) {
+        byte[] bytes = (line + "\n").getBytes(StandardCharsets.UTF_8);
         File f = logFile;
-        if (f == null) return;
-        try (FileOutputStream out = new FileOutputStream(f, true)) {
-            out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
-        } catch (Throwable ignored) {
+        if (f != null) {
+            try (FileOutputStream out = new FileOutputStream(f, true)) {
+                out.write(bytes);
+            } catch (Throwable ignored) {
+            }
         }
+        File m = mirrorFile;
+        if (m != null) {
+            try (FileOutputStream out = new FileOutputStream(m, true)) {
+                out.write(bytes);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 外部镜像日志的绝对路径，供诊断页/提示直接告诉用户去哪儿找。 */
+    public static String mirrorPath() {
+        File m = mirrorFile;
+        return m == null ? null : m.getAbsolutePath();
     }
 
     public static synchronized String dumpMemoryBuffer() {
@@ -102,5 +156,31 @@ public final class DiagLogger {
     public static void logAndRecord(String message) {
         Log.i(DetailTrimModule.TAG, message);
         info(message);
+    }
+
+    private static volatile boolean crashHandlerInstalled;
+
+    /**
+     * 把未捕获异常写进镜像日志。
+     *
+     * <p>内置补丁版「打开即闪退」时用户进不去腕刻界面，拿不到任何报告；NPatch 自己的崩溃拦截
+     * 只镜像 tag 以 {@code NPatch} 开头的日志，宿主的异常堆栈不会落盘。这里挂一层自己的
+     * handler，把堆栈原样写进 {@code Android/media/<宿主包名>/wristkit/diagnostic.log}。
+     * 必须链式调用上一个 handler，不能改掉系统的崩溃处理行为。
+     */
+    public static synchronized void installCrashHandler() {
+        if (crashHandlerInstalled) return;
+        crashHandlerInstalled = true;
+        final Thread.UncaughtExceptionHandler previous =
+                Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+            try {
+                record("CRASH", "Uncaught in " + thread.getName() + ": "
+                        + Log.getStackTraceString(error));
+            } catch (Throwable ignored) {
+            }
+            if (previous != null) previous.uncaughtException(thread, error);
+        });
+        record("INFO", "crash handler installed, mirror=" + mirrorPath());
     }
 }

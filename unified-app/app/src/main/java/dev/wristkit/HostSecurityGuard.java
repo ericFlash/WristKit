@@ -95,9 +95,12 @@ final class HostSecurityGuard {
         int hooked = 0;
         for (Method method : checker.getDeclaredMethods()) {
             if (!Modifier.isStatic(method.getModifiers())) continue;
-            if (method.getParameterCount() != 0) continue;
             Class<?> returnType = method.getReturnType();
             if (returnType != boolean.class && returnType != Boolean.class) continue;
+            // 早期版本只挂无参判定；17.0.11.300 起判定方法普遍带了 Context / String 入参，
+            // 按「无参」筛会漏挂 → 自毁分支照旧触发。这里放宽到「任意参数、返回 boolean 的静态方法」，
+            // 全部替换为 false（= 未发现异常）。
+            if (method.getParameterCount() > 3) continue;
             try {
                 framework.hook(method)
                         .setId("healthdetails:security:verdict")
@@ -128,9 +131,18 @@ final class HostSecurityGuard {
                     .setId("healthdetails:security:exit:" + owner.getSimpleName() + "." + name)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
-                        if (!invokedByTamperCheck()) return chain.proceed();
-                        DiagLogger.logAndRecord("已拦截自毁式退出：" + owner.getSimpleName()
-                                + "." + name + "(" + chain.getArg(0) + ")");
+                        String caller = describeCaller();
+                        boolean tamper = invokedByTamperCheck();
+                        // 无论吞不吞，都把「谁在退出进程」记进日志——内置版启动即崩时，
+                        // 这条记录就是唯一能定位自毁点的线索。
+                        DiagLogger.info("进程退出调用：" + owner.getSimpleName() + "." + name
+                                + "(" + chain.getArg(0) + ") by " + caller
+                                + (tamper ? " [已拦截]" : ""));
+                        if (!tamper) return chain.proceed();
+                        if (++interceptedExits == 1) {
+                            DiagLogger.logAndRecord("已拦截自毁式退出：" + owner.getSimpleName()
+                                    + "." + name + "(" + chain.getArg(0) + ") by " + caller);
+                        }
                         return null;
                     });
         } catch (Throwable t) {
@@ -138,14 +150,53 @@ final class HostSecurityGuard {
         }
     }
 
-    /** 当前调用栈是否来自自毁校验（登录主交互 / 设备页 / 我的页）。 */
+    private static volatile int interceptedExits;
+
+    /** 调用退出的第一处宿主代码帧（跳过 hook 自身与系统类）。 */
+    private static String describeCaller() {
+        StackTraceElement[] stack = new Throwable().getStackTrace();
+        StringBuilder sb = new StringBuilder();
+        int shown = 0;
+        for (int i = 2; i < stack.length && shown < 6; i++) {
+            String className = stack[i].getClassName();
+            if (className.startsWith("dev.wristkit.")
+                    || className.startsWith("de.robv.android.xposed.")
+                    || className.startsWith("io.github.libxposed.")
+                    || className.startsWith("top.nkbe.")
+                    || className.startsWith("org.lsposed.")) {
+                continue;
+            }
+            if (shown > 0) sb.append(" <- ");
+            sb.append(className).append('#').append(stack[i].getMethodName());
+            shown++;
+        }
+        return sb.length() == 0 ? "(unknown)" : sb.toString();
+    }
+
+    /** 当前调用栈是否来自自毁校验（登录主交互 / 设备页 / 我的页 / 任一安全校验类）。 */
     private static boolean invokedByTamperCheck() {
         StackTraceElement[] stack = new Throwable().getStackTrace();
         int limit = Math.min(stack.length, 24);
         for (int i = 1; i < limit; i++) {
             String className = stack[i].getClassName();
             if (TAMPER_CALLERS.contains(className)) return true;
+            if (looksLikeIntegrityGuard(className)) return true;
         }
         return false;
+    }
+
+    /**
+     * 版本兜底：宿主每次升级都可能把自毁逻辑换类名 / 换调用点
+     * （17.0.10.330 上是 {@code MainInteractors}，17.0.11.300 上已不在这些类里）。
+     * 只按「类名里带安全/校验语义」放行拦截，不扩大成「拦截一切 com.huawei.* 退出」，
+     * 避免把用户主动退出也吞掉。
+     */
+    private static boolean looksLikeIntegrityGuard(String className) {
+        if (className == null || !className.startsWith("com.huawei.")) return false;
+        String lower = className.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("security") || lower.contains("seccheck")
+                || lower.contains("tamper") || lower.contains("integrity")
+                || lower.contains("signature") || lower.contains("sigcheck")
+                || lower.contains("certcheck") || lower.contains("appcheck");
     }
 }

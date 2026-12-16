@@ -94,17 +94,32 @@ final class HmsLiteLoginGuard {
 
     private static boolean hookIsHmsLiteEnable(XposedInterface framework, ClassLoader loader,
                                                long hostVersion) {
+        // 不再按版本号提前放弃：11.300 上 CommonUtil 的方法名/签名可能没变，只是版本号不同，
+        // 提前 return 会把唯一能救登录的 hook 白扔掉。改为「尽力挂、挂不上再记录」。
         if (hostVersion != DetailTrimModule.VERIFIED_HOST_VERSION) {
             DiagLogger.logAndRecord("宿主版本 " + hostVersion
-                    + " 非已验证版本，仅通过 hmslite 偏好启用网页登录");
-            return false;
+                    + " 非已验证版本，尝试兼容挂载 HMS Lite 开关");
         }
         try {
             Class<?> commonUtil = Class.forName(COMMON_UTIL_CLASS, false, loader);
-            Method target = commonUtil.getDeclaredMethod(IS_HMS_LITE_METHOD_1700010330, Context.class);
-            if (!Modifier.isStatic(target.getModifiers())
-                    || (target.getReturnType() != boolean.class && target.getReturnType() != Boolean.class)) {
-                DiagLogger.warn("CommonUtil.ab 签名不符，跳过 hook", null);
+            Method target = null;
+            try {
+                target = commonUtil.getDeclaredMethod(IS_HMS_LITE_METHOD_1700010330, Context.class);
+            } catch (NoSuchMethodException notFound) {
+                // 方法名混淆不稳定：退化为「任意静态 boolean 且首参 Context 的方法」。
+                for (Method candidate : commonUtil.getDeclaredMethods()) {
+                    if (!Modifier.isStatic(candidate.getModifiers())) continue;
+                    if (candidate.getReturnType() != boolean.class
+                            && candidate.getReturnType() != Boolean.class) continue;
+                    Class<?>[] params = candidate.getParameterTypes();
+                    if (params.length == 1 && params[0] == Context.class) {
+                        target = candidate;
+                        break;
+                    }
+                }
+            }
+            if (target == null) {
+                DiagLogger.warn("CommonUtil 未找到 HMS Lite 开关方法，跳过 hook", null);
                 return false;
             }
             framework.hook(target)
@@ -114,7 +129,7 @@ final class HmsLiteLoginGuard {
             Log.i(DetailTrimModule.TAG, "hmslite switch hooked: CommonUtil." + target.getName());
             return true;
         } catch (Throwable t) {
-            DiagLogger.warn("CommonUtil.ab 挂载失败", t);
+            DiagLogger.warn("CommonUtil 开关挂载失败", t);
             return false;
         }
     }

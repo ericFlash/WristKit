@@ -116,6 +116,8 @@ public final class DetailTrimModule extends XposedModule {
         LinkageDiagnostics.start(app, HOST);
         LinkageDiagnostics.mark(hostVersion == VERIFIED_HOST_VERSION ? "TRIM_EXACT" : "TRIM_COMPAT");
         DiagLogger.init(app, hostVersion, hostVersionName);
+        // 宿主启动即崩时用户进不到腕刻界面，必须让堆栈自己落盘（Android/media 镜像日志）。
+        DiagLogger.installCrashHandler();
         try {
             InAppMiuixHost.setModuleApkPath(getModuleApplicationInfo().sourceDir);
         } catch (RuntimeException error) {
