@@ -285,7 +285,7 @@ private fun formatReportWithSettings(
     val mode = when {
         !state.inProcessMode -> "LSPosed"
         InAppMiuixHost.isLsposedHost() -> "LSPosed 宿主内设置"
-        else -> "LSPatch 内置"
+        else -> "补丁内置（${dev.wristkit.DiagLogger.framework()}）"
     }
     appendLine("运行形态=$mode Root=${state.rootAvailable} 用户空间=$userId SDK=$sdk 品牌=$brand")
     appendLine("宿主版本=${state.hostVersionName} 精确适配=${state.hostVersionMatched} 挂载记录=${snapshot.hookPid?.let { "$it ${snapshot.hookStatus}" } ?: "无有效记录"}")

@@ -53,7 +53,7 @@ public final class LSPatchBridge implements IXposedHookZygoteInit, IXposedHookLo
         if (isIsolatedProcess()) return;
 
         try {
-            DiagLogger.markFramework("LSPatch / XposedBridge Embedded");
+            DiagLogger.markFramework("Legacy XposedBridge embedded" + patchFrameworkSuffix());
             LegacyXposedAdapter adapter = new LegacyXposedAdapter(modulePath, lpparam.appInfo);
             LinkageDiagnostics.install(adapter, proc);
             EmbeddedParam param = new EmbeddedParam(lpparam, proc);
@@ -113,6 +113,25 @@ public final class LSPatchBridge implements IXposedHookZygoteInit, IXposedHookLo
     /** 与 LSPatch 的 {@code LSPApplication#isIsolated} 同判据：uid 落在 90000+ 段。 */
     private static boolean isIsolatedProcess() {
         return (android.os.Process.myUid() % 100000) >= 90000;
+    }
+
+    /**
+     * 补丁框架名只用于诊断展示——判「是否内置」用的是
+     * {@link DetailTrimModule#isEmbeddedPatchFramework(String)}，不依赖这里。
+     * 内置模式下宿主的 APK 已被解包到框架私有目录，路径里带框架痕迹。
+     */
+    private static String patchFrameworkSuffix() {
+        String path = null;
+        try {
+            android.app.Application app = android.app.ActivityThread.currentApplication();
+            if (app != null) path = app.getPackageResourcePath();
+        } catch (Throwable ignored) {
+        }
+        if (path == null) return "";
+        String lower = path.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("npatch")) return " (NPatch)";
+        if (lower.contains("lspatch")) return " (LSPatch)";
+        return "";
     }
 
     private static final class EmbeddedParam
