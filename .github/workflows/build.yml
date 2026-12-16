@@ -44,6 +44,8 @@ jobs:
         run: |
           tmp="$(mktemp -d)"
           cd "$tmp"
+          # Gradle 9 拒绝在没有 build 的目录里跑 wrapper 任务，先放一个最小 settings。
+          printf 'rootProject.name = "wrapper-gen"\n' > settings.gradle.kts
           gradle wrapper --gradle-version=8.14.3 --no-daemon
           cp -r gradle gradlew gradlew.bat "$GITHUB_WORKSPACE/unified-app/"
           cd "$GITHUB_WORKSPACE/unified-app"
