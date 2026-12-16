@@ -16,8 +16,8 @@
 | NPatch Manager | https://github.com/7723mod/NPatch/releases → **必须 v1.1.0**（`manager-v1.1.0-857-release.apk`） |
 
 > 本文与产物对应关系：大小 3,028,481 B，SHA256
-> `BA4FBBBCA8CA29E2F0C622198EE700173381F2404F792A5A46ED0724F39BC162`，
-> 来源 CI run #14（`49765955213`），head `07633c7`。哈希只用于确认手上的包和本文同批。
+> `BCABBF404E3D35ACA021A0E89B797246D832F089BB8506B3C49EF133342C462D`，
+> 来源 CI run #15（`49769807544`），head `f10b4db`。哈希只用于确认手上的包和本文同批。
 
 NPatch 版本不能随便挑：设备是 Android 17（SDK 37）时只有 v1.1.0 修完 `Writable dex file is not allowed`
 和 ColorOS 17 的补丁问题；v1.0.6 及更早的 Manager **必须先卸载再装新版**（官方升级须知）。
