@@ -37,10 +37,18 @@ jobs:
           java -version
           gradle --version | head -n 12
 
+      # runner 预装的是 Gradle 9.x，而 AGP 8.13.2 依赖 Gradle 9.6 已删除的内部 API。
+      # 所以不能在工程目录里直接跑 `gradle wrapper`（那会先配置工程、加载 AGP 而失败），
+      # 要在空的临时目录里生成 wrapper，再拷进来。
       - name: Generate gradlew
-        run: gradle wrapper --gradle-version=8.14.3
+        run: |
+          tmp="$(mktemp -d)"
+          cd "$tmp"
+          gradle wrapper --gradle-version=8.14.3 --no-daemon
+          cp -r gradle gradlew gradlew.bat "$GITHUB_WORKSPACE/unified-app/"
+          cd "$GITHUB_WORKSPACE/unified-app"
+          ./gradlew --version | head -n 12
 
-      # 先编 debug：不做 R8，Kotlin/Java 签名不匹配等编译错误最先暴露。
       - name: Assemble Debug
         run: ./gradlew :app:assembleDebug --stacktrace --no-daemon
 
