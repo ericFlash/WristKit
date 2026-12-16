@@ -1708,6 +1708,19 @@ final class XiaomiLiveRelay {
             LinkageDiagnostics.mark("LIVE_SETTINGS_PUSHED");
             return perSource(config, source);
         }
+        // 内置补丁版：模块与宿主同包名同 UID，配置就在自己进程里，不必也不该走 IPC。
+        // 这里没有 Provider（模块清单不会合并进宿主）也收不到广播（DaemonService
+        // 注册接收器之前发的都丢了），读快照文件是唯一可靠的路径。
+        Bundle local = SourceSettings.localConfig(host);
+        if (local != null) {
+            LinkageDiagnostics.mark("LIVE_SETTINGS_LOCAL");
+            // 与广播路径对齐：快照里带着 upk 官方卡包档案，第一次读到就热加载。
+            String localProfiles = local.getString("profiles");
+            if (localProfiles != null && !localProfiles.isEmpty() && DYNAMIC_PROFILES.isEmpty()) {
+                applyDynamicProfiles(localProfiles);
+            }
+            return perSource(local, source);
+        }
         Bundle fresh = SourceSettings.callHost(host, "status", source, observed);
         if (fresh != null) {
             cacheSettings(host, source, fresh);

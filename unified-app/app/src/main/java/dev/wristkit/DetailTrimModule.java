@@ -110,6 +110,15 @@ public final class DetailTrimModule extends XposedModule {
             safeInstall("HostSecurityGuard", () -> HostSecurityGuard.install(this, loader));
             safeInstall("HmsLiteLoginGuard",
                     () -> HmsLiteLoginGuard.install(this, app, loader, hostVersion));
+            // 内置补丁版没有独立的腕刻首页：MainActivity.onCreate 里那套
+            // 「首次运行预勾选默认来源 + 广播下发配置」永远不会执行。缺少预勾选时
+            // enabledPackages 为空，XiaomiLiveRelay.perSource 会把每一张卡都判成
+            // 「未勾选」直接拦掉，表现为实况窗静默不出现（联动总开关打开也没用）。
+            // ensureDefaults 幂等（defaults.applied 标记），重复调用无副作用。
+            safeInstall("SourceDefaults", () -> {
+                dev.wristkit.wristlive.SourceSettings.ensureDefaults(app);
+                dev.wristkit.wristlive.SourceSettings.pushConfig(app);
+            });
         }
         int ready = 0;
         TrimConfig trimConfig = new TrimConfig(app);
@@ -244,10 +253,13 @@ public final class DetailTrimModule extends XposedModule {
         if (embeddedNotice != null) return true;
         AlertDialog dialog = new AlertDialog.Builder(activity)
                 .setTitle("腕刻内置版 · 使用须知")
-                .setMessage("挂载状态：" + startupMessage() + "\n\n功能：按开关精简广告、推广卡片、商城入口与角标。\n\n"
+                .setMessage("挂载状态：" + startupMessage() + "\n\n功能：按开关精简广告、推广卡片、商城入口与角标；"
+                        + "可在设置里开启手机与手表联动，把手机上正在进行的实况（计时器、外卖、导航等）推到手表。\n\n"
                         + "设置：进入华为运动健康的「我的」，长按底部「关于」打开助手设置。\n\n"
-                        + "局限：内置版没有手机与手表联动。重签名后，账号登录、切换账号或 HMS 服务"
-                        + "可能受系统兼容性影响。遇到闪退可改用官方版。\n\n"
+                        + "联动前提：需要在系统设置里给华为运动健康开启通知使用权。\n\n"
+                        + "局限：内置版拿不到系统界面的流体云渲染通道，实况窗正文取自通知自带文案，"
+                        + "进度取自通知自身的进度条；倒计时与卡片模板可能不如官方版完整。"
+                        + "重签名后，账号登录、切换账号或 HMS 服务可能受系统兼容性影响。遇到闪退可改用官方版。\n\n"
                         + "本项目为独立第三方项目，仅供个人学习交流。")
                 .setCancelable(false)
                 .setPositiveButton("跳过（5s）", (value, which) -> embeddedNoticeAccepted = true)

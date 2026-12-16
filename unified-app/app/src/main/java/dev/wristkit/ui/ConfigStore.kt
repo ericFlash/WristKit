@@ -1513,15 +1513,42 @@ object ConfigStore {
         if (state.inProcessMode) {
             val dir = File(context.noBackupFilesDir, "huawei_trim")
             val hook = File(dir, "hook_status")
-            val trace = File(dir, "trace-com.huawei.health.log")
+            // 内置补丁版里宿主的每个进程都写自己的 trace（同包共用 data 目录），
+            // 因此这里能直接枚举出 :DaemonService / :PhoneService 是否真的跑起来了。
+            // 只读主进程 trace 会让诊断永远报「DaemonService 当前未运行」，
+            // 把「没重启运动健康」误判成「通知使用权没开」。
+            val traces = runCatching {
+                dir.listFiles { file ->
+                    file.isFile && file.name.startsWith("trace-") && file.name.endsWith(".log")
+                }
+            }.getOrNull()?.sortedBy { it.name } ?: emptyList()
             return diagnosticSnapshot(buildString {
                 appendLine("P:${android.os.Process.myPid()} $HOST_PKG")
+                // 进程名 → pid 取自该进程 trace 的最后一条事件（事件行以 pid=<n> 结尾）。
+                // 文件名把 ':' 换成了 '_'（见 LinkageDiagnostics.start），反解时只还原
+                // 宿主包名之后的第一段，避免把包名里本来的下划线也改成冒号。
+                for (file in traces) {
+                    val slug = file.name.removePrefix("trace-").removeSuffix(".log")
+                    val process = if (slug.startsWith(HOST_PKG)) {
+                        HOST_PKG + slug.removePrefix(HOST_PKG).replaceFirst("_", ":")
+                    } else {
+                        slug
+                    }
+                    val pid = runCatching {
+                        file.useLines { lines ->
+                            lines.mapNotNull { line ->
+                                line.substringAfterLast(" pid=", "").trim().toIntOrNull()
+                            }.lastOrNull()
+                        }
+                    }.getOrNull() ?: continue
+                    appendLine("P:$pid $process")
+                }
                 appendLine("H:" + when {
                     !hook.exists() -> "MISSING"
                     else -> runCatching { hook.bufferedReader().use { it.readLine() } }
                         .getOrNull()?.take(96) ?: "UNREADABLE"
                 })
-                for (file in listOf(File("${trace.path}.prev"), trace)) {
+                for (file in traces.flatMap { listOf(File("${it.path}.prev"), it) }) {
                     val lines = runCatching {
                         file.useLines { it.fold(ArrayDeque<String>()) { tail, line ->
                             if (tail.size == 80) tail.removeFirst()

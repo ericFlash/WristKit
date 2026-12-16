@@ -209,7 +209,10 @@ private fun formatReportWithSettings(
         !linkageEnabled -> appendLine("手表联动 · 总开关关闭，进入联动页开启。")
         !linksUsable -> appendLine("手表联动 · 助手缺少 Root，无法核实联动进程及作用域。")
         else -> {
-            val scopeKnown = state.lsposed.state == LsposedState.ACTIVE
+            // 作用域只对 LSPosed 有意义：内置补丁版被注入宿主的全部进程，没有「勾选作用域」
+            // 这回事。内置模式下 state.lsposed 是构造出来的 ACTIVE 占位，若仍按 scopeKnown
+            // 判定，会把「未勾选时钟/通知管理作用域」这类不存在的故障写进报告。
+            val scopeKnown = state.lsposed.state == LsposedState.ACTIVE && !state.inProcessMode
             val phoneRunning = snapshot.processes.any { it.name == "com.huawei.health:PhoneService" }
             val daemonRunning = snapshot.processes.any { it.name == "com.huawei.health:DaemonService" }
             appendLine("系统时钟 · " + when {

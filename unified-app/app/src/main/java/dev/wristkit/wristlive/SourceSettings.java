@@ -10,6 +10,7 @@ import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Parcel;
 import android.os.RemoteException;
 import android.os.SystemClock;
 import android.provider.Settings;
@@ -19,6 +20,7 @@ import org.json.JSONObject;
 
 import dev.wristkit.PlatformProfile;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -44,6 +46,10 @@ public final class SourceSettings extends ContentProvider {
     public static final String EXTRA_CONFIG = "config";
 
     public static final String LINKAGE_ENABLED_KEY = "linkage.enabled";
+    /** 宿主包名：内置补丁版里本进程就是宿主，据此判断快照写在谁的目录下。 */
+    public static final String HOST_PACKAGE = "com.huawei.health";
+    /** 内置补丁版的跨进程配置快照（parcel 后的 Bundle），见 {@link #localConfig}。 */
+    private static final String SNAPSHOT_NAME = "sources_snapshot.bin";
     static final Uri LINKAGE_URI = URI.buildUpon().appendPath("linkage").build();
     static final Uri DND_REQUEST_URI = URI.buildUpon().appendPath("dnd-request").build();
 
@@ -139,7 +145,7 @@ public final class SourceSettings extends ContentProvider {
     public static void pushConfig(Context context) {
         if (context == null) return;
         try {
-            Bundle config = new Bundle();
+            Bundle config = buildConfig(context);
             // 官方卡包档案随配置下发，宿主侧字段级映射即时升级，不依赖编译期写死。
             // 扫描较重（root tar 36MB 解析）不能卡 UI 线程：有缓存先随包下发，
             // 后台线程做指纹节流重扫；首次无缓存时扫完补推一次（递归深度 1）。
@@ -167,37 +173,161 @@ public final class SourceSettings extends ContentProvider {
             } catch (Throwable profileError) {
                 android.util.Log.w("SourceSettings", "profile scan skipped", profileError);
             }
-            config.putBoolean("liveEnabled", isLinkageEnabled(context) && isLiveEnabled(context));
-            config.putBoolean("syncAllFocus", isSyncAllFocus(context));
-            config.putBoolean("syncMedia", isSyncMedia(context));
-            config.putBoolean("syncCall", isSyncCall(context));
-            config.putBoolean("probe", prefs(context).getBoolean("live.probe", false));
-            config.putInt("progressTemplate", getProgressTemplate(context));
-            java.util.ArrayList<String> enabledPackages = new java.util.ArrayList<>();
-            java.util.ArrayList<Integer> categories = new java.util.ArrayList<>();
-            java.util.ArrayList<String> disabledPackages = new java.util.ArrayList<>();
-            for (Map.Entry<String, Source> entry : list(context).entrySet()) {
-                if (!enabled(context, entry.getKey())) {
-                    // 显式关闭的单独收集：全部应用模式下它是「屏蔽例外」，宿主要按它拦截。
-                    if (isExplicitlyDisabled(context, entry.getKey())) {
-                        disabledPackages.add(entry.getKey());
-                    }
-                    continue;
-                }
-                enabledPackages.add(entry.getKey());
-                categories.add(entry.getValue().categories);
+            // 三个通道各管一段：快照文件覆盖内置版的跨进程读（Provider 不存在、
+            // 广播看时机），广播覆盖外置版的 DaemonService，prefs 变化通知覆盖 UI。
+            // 快照只在进程属于宿主包时才有意义：外置版界面跑在 dev.wristkit 里，
+            // 写出来的是模块自己的 no_backup 目录，宿主进程读不到，纯属浪费 I/O。
+            if (HOST_PACKAGE.equals(context.getPackageName())) {
+                writeSnapshot(context, config);
             }
-            appendMissingEnabled(context, enabledPackages, categories);
-            appendMissingDisabled(context, disabledPackages);
-            config.putStringArrayList("enabledPackages", enabledPackages);
-            config.putIntegerArrayList("categoryValues", categories);
-            config.putStringArrayList("disabledPackages", disabledPackages);
             Intent intent = new Intent(ACTION_PUSH_CONFIG);
             intent.putExtra(EXTRA_CONFIG, config);
             context.sendBroadcast(intent);
         } catch (RuntimeException error) {
             android.util.Log.w("SourceSettings", "pushConfig failed", error);
         }
+    }
+
+    /**
+     * 进程内直读配置：内置补丁版（模块 APK 被内嵌进宿主）专用。
+     *
+     * <p>LSPatch / NPatch 只是把模块的 dex+assets 注入宿主，<b>不会合并模块清单</b>，
+     * 所以本 Provider 在宿主里根本不存在——{@link #callHost} 恒返回 null，
+     * {@link #ACTION_PUSH_CONFIG} 广播又要等 DaemonService 把接收器注册上才收得到
+     * （宿主进程启动顺序不确定，安装后首次广播大概率丢失）。两者一起失效时
+     * {@code XiaomiLiveRelay} 会把所有实况来源判成「无配置」整体拦掉。
+     *
+     * <p>内置版里界面与通知转发分别跑在宿主主进程和 {@code :DaemonService}，
+     * {@code SharedPreferences} 的进程内缓存不跨进程刷新，因此配置不靠 prefs
+     * 共享，而是每次推送时把整包 {@link Bundle} parcel 成快照文件，
+     * 读侧按文件 mtime 判断是否需要重新读盘。LSPosed 模式下界面在模块自己的
+     * 包名进程里跑，快照写在模块的 no_backup 目录，宿主进程读不到，
+     * 自动退回原来的三级兜底。
+     *
+     * @return 与 {@link #pushConfig} 同构的配置包；非内置版或从未推送过时返回 null。
+     */
+    public static Bundle localConfig(Context host) {
+        if (host == null) return null;
+        try {
+            File file = snapshotFile(host);
+            if (!file.isFile()) return null;
+            long modified = file.lastModified();
+            long length = file.length();
+            // 每条通知都会问一次，同一个 (mtime, 长度) 说明没改过，直接用上次结果。
+            // 单看 mtime 不够：部分文件系统时间粒度是秒，同一秒内的连续两次推送
+            // 会被误判成「没变」，新勾选的应用就永远不生效。
+            Bundle cached = snapshotCache;
+            if (cached != null && modified == snapshotMtime && length == snapshotLength) return cached;
+            byte[] bytes = readFully(file);
+            if (bytes == null || bytes.length == 0) return null;
+            Parcel parcel = Parcel.obtain();
+            try {
+                parcel.unmarshall(bytes, 0, bytes.length);
+                parcel.setDataPosition(0);
+                Bundle config = parcel.readBundle(SourceSettings.class.getClassLoader());
+                if (config == null) return null;
+                snapshotMtime = modified;
+                snapshotLength = length;
+                snapshotCache = config;
+                return config;
+            } finally {
+                parcel.recycle();
+            }
+        } catch (RuntimeException error) {
+            android.util.Log.w("SourceSettings", "localConfig failed", error);
+            return null;
+        }
+    }
+
+    /** 把配置快照写到宿主 no_backup 目录，供其他进程（:DaemonService）直读。 */
+    private static void writeSnapshot(Context context, Bundle config) {
+        File file = snapshotFile(context);
+        File tmp = new File(file.getPath() + ".tmp");
+        try {
+            Parcel parcel = Parcel.obtain();
+            byte[] bytes;
+            try {
+                parcel.writeBundle(config);
+                bytes = parcel.marshall();
+            } finally {
+                parcel.recycle();
+            }
+            File dir = file.getParentFile();
+            if (dir != null && !dir.isDirectory() && !dir.mkdirs()) return;
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                out.write(bytes);
+                out.flush();
+                out.getFD().sync();
+            }
+            if (!tmp.renameTo(file)) {
+                // 某些 data 分区不认跨路径 rename，退化成「删了再改名」。
+                if (file.exists() && !file.delete()) return;
+                if (!tmp.renameTo(file)) tmp.delete();
+            }
+            snapshotMtime = Long.MIN_VALUE;
+            snapshotLength = -1L;
+            snapshotCache = null;
+        } catch (RuntimeException | java.io.IOException error) {
+            android.util.Log.w("SourceSettings", "snapshot write failed", error);
+            tmp.delete();
+        }
+    }
+
+    private static File snapshotFile(Context context) {
+        return new File(new File(context.getNoBackupFilesDir(), "huawei_trim"), SNAPSHOT_NAME);
+    }
+
+    private static byte[] readFully(File file) {
+        try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
+            byte[] bytes = new byte[(int) file.length()];
+            int offset = 0;
+            while (offset < bytes.length) {
+                int read = in.read(bytes, offset, bytes.length - offset);
+                if (read <= 0) break;
+                offset += read;
+            }
+            if (offset == bytes.length) return bytes;
+            byte[] exact = new byte[offset];
+            System.arraycopy(bytes, 0, exact, 0, offset);
+            return exact;
+        } catch (java.io.IOException error) {
+            return null;
+        }
+    }
+
+    private static volatile long snapshotMtime = Long.MIN_VALUE;
+    private static volatile long snapshotLength = -1L;
+    private static volatile Bundle snapshotCache;
+
+    /** 组装完整配置包（不含 profiles 与广播，供 pushConfig / localConfig 共用）。 */
+    private static Bundle buildConfig(Context context) {
+        Bundle config = new Bundle();
+        config.putBoolean("liveEnabled", isLinkageEnabled(context) && isLiveEnabled(context));
+        config.putBoolean("syncAllFocus", isSyncAllFocus(context));
+        config.putBoolean("syncMedia", isSyncMedia(context));
+        config.putBoolean("syncCall", isSyncCall(context));
+        config.putBoolean("probe", prefs(context).getBoolean("live.probe", false));
+        config.putInt("progressTemplate", getProgressTemplate(context));
+        java.util.ArrayList<String> enabledPackages = new java.util.ArrayList<>();
+        java.util.ArrayList<Integer> categories = new java.util.ArrayList<>();
+        java.util.ArrayList<String> disabledPackages = new java.util.ArrayList<>();
+        for (Map.Entry<String, Source> entry : list(context).entrySet()) {
+            if (!enabled(context, entry.getKey())) {
+                // 显式关闭的单独收集：全部应用模式下它是「屏蔽例外」，宿主要按它拦截。
+                if (isExplicitlyDisabled(context, entry.getKey())) {
+                    disabledPackages.add(entry.getKey());
+                }
+                continue;
+            }
+            enabledPackages.add(entry.getKey());
+            categories.add(entry.getValue().categories);
+        }
+        appendMissingEnabled(context, enabledPackages, categories);
+        appendMissingDisabled(context, disabledPackages);
+        config.putStringArrayList("enabledPackages", enabledPackages);
+        config.putIntegerArrayList("categoryValues", categories);
+        config.putStringArrayList("disabledPackages", disabledPackages);
+        return config;
     }
 
     /**
