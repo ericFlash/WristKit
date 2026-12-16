@@ -123,8 +123,12 @@ public final class LSPatchBridge implements IXposedHookZygoteInit, IXposedHookLo
     private static String patchFrameworkSuffix() {
         String path = null;
         try {
-            android.app.Application app = android.app.ActivityThread.currentApplication();
-            if (app != null) path = app.getPackageResourcePath();
+            // ActivityThread 是隐藏 API，编译期不可见，只能反射（同 WristLiveBridge#registerFluidReceiver）。
+            Object app = Class.forName("android.app.ActivityThread")
+                    .getMethod("currentApplication").invoke(null);
+            if (app instanceof android.app.Application) {
+                path = ((android.app.Application) app).getPackageResourcePath();
+            }
         } catch (Throwable ignored) {
         }
         if (path == null) return "";
