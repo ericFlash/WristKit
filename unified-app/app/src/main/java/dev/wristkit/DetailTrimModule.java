@@ -34,6 +34,25 @@ public final class DetailTrimModule extends XposedModule {
     private boolean launchStatusShown;
     private String startupStatus = "failed";
 
+    /**
+     * 当前是否运行在「补丁重签名宿主」里（LSPatch / NPatch / 其他基于 XposedBridge 的内嵌框架）。
+     *
+     * <p>判据刻意做成「不是 LSPosed 就算内置」而不是「等于某个名字」：补丁框架的
+     * {@code getFrameworkName()} 各不相同——腕刻自己的旧版适配层返回 {@code "LSPatchBridge"}，
+     * 而 NPatch 的 {@code EmbeddedXposedService} 返回 {@code "NPatch"}。按名字白名单写死会
+     * 在换框架时静默跳过整块重签名修复层（宿主签名自校验 → 打开即闪退、HMS Core 登录 → 6003、
+     * 默认来源未预勾选 → 实况窗静默不出现），而且症状完全不像"框架名不匹配"。
+     *
+     * <p>LSPosed 走 libxposed API、宿主保持官方签名，这些补丁一个都不需要，也一个都不该装。
+     */
+    static boolean isEmbeddedPatchFramework(String frameworkName) {
+        return frameworkName == null || !frameworkName.startsWith("LSPosed");
+    }
+
+    boolean isEmbeddedPatch() {
+        return isEmbeddedPatchFramework(getFrameworkName());
+    }
+
     @Override
     public void onModuleLoaded(XposedModuleInterface.ModuleLoadedParam param) {
         process = param.getProcessName();
@@ -71,7 +90,7 @@ public final class DetailTrimModule extends XposedModule {
                                         new Application.ActivityLifecycleCallbacks() {
                                     @Override public void onActivityResumed(Activity activity) {
                                         if (isHealthMain(activity)) showLaunchStatus(activity,
-                                                "LSPatchBridge".equals(getFrameworkName()));
+                                                isEmbeddedPatch());
                                     }
                                     @Override public void onActivityCreated(Activity activity, Bundle state) {}
                                     @Override public void onActivityStarted(Activity activity) {}
@@ -93,7 +112,7 @@ public final class DetailTrimModule extends XposedModule {
 
     private void install(Application app, long hostVersion, String hostVersionName) {
         long t0 = android.os.SystemClock.elapsedRealtime();
-        boolean embedded = "LSPatchBridge".equals(getFrameworkName());
+        boolean embedded = isEmbeddedPatch();
         LinkageDiagnostics.start(app, HOST);
         LinkageDiagnostics.mark(hostVersion == VERIFIED_HOST_VERSION ? "TRIM_EXACT" : "TRIM_COMPAT");
         DiagLogger.init(app, hostVersion, hostVersionName);

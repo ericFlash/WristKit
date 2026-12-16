@@ -92,7 +92,7 @@ final class DevicePageTrim {
         hookDelegates(framework, loader);
         hookVMallSuppression(framework, loader);
         hookLegacyDeviceFragments(framework, loader);
-        if (!"LSPatchBridge".equals(framework.getFrameworkName())) {
+        if (!DetailTrimModule.isEmbeddedPatchFramework(framework.getFrameworkName())) {
             hookHmsStatusBarGuard(framework, loader);
         }
         Log.i(DetailTrimModule.TAG, "Native DevicePageTrim ready (cross-version)");
