@@ -760,7 +760,7 @@ public final class SourceSettings extends ContentProvider {
     private static final String[] DEFAULT_ENABLED = {
             "com.coloros.alarmclock", "com.oplus.alarmclock", "com.android.deskclock",
             "com.jingdong.app.mall", "com.sankuai.meituan", "me.ele",
-            "com.sdu.didi.psenger", "com.autonavi.minimap"
+            "com.sdu.didi.psnger", "com.autonavi.minimap"
     };
 
     /** 首次运行时给常用应用挂上默认开关；已处理过则跳过（尊重用户后续改动）。 */
@@ -768,7 +768,10 @@ public final class SourceSettings extends ContentProvider {
         if (context == null) return;
         try {
             android.content.SharedPreferences prefs = prefs(context);
-            if (prefs.getBoolean("defaults.applied", false)) return;
+            if (prefs.getBoolean("defaults.applied", false)) {
+                migrateDiDiTypo(prefs);
+                return;
+            }
             android.content.SharedPreferences.Editor editor = prefs.edit();
             for (String pkg : DEFAULT_ENABLED) {
                 if (!prefs.contains(pkg)) editor.putBoolean(pkg, true);
@@ -778,6 +781,27 @@ public final class SourceSettings extends ContentProvider {
             publish(context);
         } catch (RuntimeException error) {
             android.util.Log.w("SourceSettings", "ensureDefaults failed", error);
+        }
+    }
+
+    /**
+     * 修早期版本把滴滴包名写成 {@code com.sdu.didi.psenger}（正确是 {@code psnger}）留下的残键。
+     *
+     * <p>写错的键对应的包根本不存在，所以没造成误转发，但用户的滴滴默认开关因此一直是关的。
+     * 把残键的值搬到正确包名上（不覆盖用户显式设过的值），再删掉残键。
+     */
+    private static void migrateDiDiTypo(android.content.SharedPreferences prefs) {
+        final String typo = "com.sdu.didi.psenger";
+        final String fixed = "com.sdu.didi.psnger";
+        try {
+            if (!prefs.contains(typo)) return;
+            boolean value = prefs.getBoolean(typo, false);
+            android.content.SharedPreferences.Editor editor = prefs.edit();
+            if (value && !prefs.contains(fixed)) editor.putBoolean(fixed, true);
+            editor.remove(typo).apply();
+            android.util.Log.i("SourceSettings", "migrated diDi typo key, value=" + value);
+        } catch (RuntimeException error) {
+            android.util.Log.w("SourceSettings", "migrateDiDiTypo failed", error);
         }
     }
 
