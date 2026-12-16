@@ -47,6 +47,7 @@ public final class LSPatchBridge implements IXposedHookZygoteInit, IXposedHookLo
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (lpparam == null || lpparam.packageName == null) return;
+        DiagLogger.info("bridge enter pkg=" + lpparam.packageName + " proc=" + lpparam.processName);
         if (!DetailTrimModule.HOST.equals(lpparam.packageName)) return;
         String proc = lpparam.processName != null ? lpparam.processName : lpparam.packageName;
         // 隔离进程（app_zygote 派生的 webview/sandbox 等）没有 Application，跳过。
@@ -54,6 +55,15 @@ public final class LSPatchBridge implements IXposedHookZygoteInit, IXposedHookLo
 
         try {
             DiagLogger.markFramework("Legacy XposedBridge embedded" + patchFrameworkSuffix());
+            // 崩溃处理器要尽早挂：宿主启动即崩时，最先崩的往往就是下面这段分发本身。
+            DiagLogger.installCrashHandler();
+            // 逃生开关：用户在 Android/media/<宿主>/wristkit/ 下建一个 disable 文件，
+            // 模块就完全不接管宿主。内置版把宿主弄到开不了机时，这是唯一不需要
+            // root、也不需要重装包的自救手段。
+            if (DiagLogger.isModuleDisabled()) {
+                DiagLogger.info("module disabled by escape file, skipping " + proc);
+                return;
+            }
             LegacyXposedAdapter adapter = new LegacyXposedAdapter(modulePath, lpparam.appInfo);
             LinkageDiagnostics.install(adapter, proc);
             EmbeddedParam param = new EmbeddedParam(lpparam, proc);
@@ -63,11 +73,14 @@ public final class LSPatchBridge implements IXposedHookZygoteInit, IXposedHookLo
                 trimModule.attachFramework(adapter, () -> {});
                 trimModule.onModuleLoaded(new EmbeddedProcess(proc));
                 trimModule.onPackageReady(param);
+                DiagLogger.info("bridge trim engine dispatched for " + proc);
                 Log.i(DetailTrimModule.TAG,
                         "LSPatch embedded trim engine dispatched for " + proc);
             }
             installLinkageBridges(adapter, param, proc);
+            DiagLogger.info("bridge done for " + proc);
         } catch (Throwable t) {
+            DiagLogger.warn("LSPatch bridge init failed", t);
             Log.e(DetailTrimModule.TAG, "LSPatch bridge init failed", t);
         }
     }

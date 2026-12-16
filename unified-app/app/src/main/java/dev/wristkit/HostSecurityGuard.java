@@ -76,8 +76,56 @@ final class HostSecurityGuard {
     static synchronized void install(XposedInterface framework, ClassLoader loader) {
         if (installed) return;
         installed = true;
+        dumpEnvironment();
         hookVerdicts(framework, loader);
         hookProcessExit(framework);
+    }
+
+    /**
+     * 落盘一份「当前宿主长什么样」，用于跨版本定位自毁点。
+     *
+     * <p>宿主每次升级都可能换类名、换判据、换退出方式，没有这份快照就只能靠猜。
+     * 只记录类名/方法名/路径/签名摘要，不含任何用户数据。
+     */
+    private static void dumpEnvironment() {
+        try {
+            Object app = Class.forName("android.app.ActivityThread")
+                    .getMethod("currentApplication").invoke(null);
+            if (app instanceof android.app.Application) {
+                android.app.Application application = (android.app.Application) app;
+                DiagLogger.info("宿主路径：" + application.getPackageResourcePath());
+                try {
+                    DiagLogger.info("宿主 sourceDir：" + application.getApplicationInfo().sourceDir);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    android.content.pm.PackageInfo info = application.getPackageManager()
+                            .getPackageInfo(DetailTrimModule.HOST, 0);
+                    DiagLogger.info("宿主版本：" + info.versionName + " (" + info.getLongVersionCode() + ")");
+                    // 只要签名摘要前 8 位，够比对是不是官方包，不构成敏感信息。
+                    android.content.pm.Signature[] sigs = info.signatures;
+                    if (sigs != null && sigs.length > 0) {
+                        String hash = hex(sigs[0].toByteArray());
+                        DiagLogger.info("宿主签名摘要：" + (hash.length() > 16 ? hash.substring(0, 16) : hash));
+                    }
+                } catch (Throwable error) {
+                    DiagLogger.warn("宿主版本/签名读取失败", error);
+                }
+            }
+        } catch (Throwable error) {
+            DiagLogger.warn("宿主环境快照失败", error);
+        }
+    }
+
+    private static String hex(byte[] data) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(data);
+            StringBuilder sb = new StringBuilder();
+            for (byte b : digest) sb.append(String.format(java.util.Locale.ROOT, "%02x", b));
+            return sb.toString().toUpperCase(java.util.Locale.ROOT);
+        } catch (Throwable error) {
+            return "";
+        }
     }
 
     /**
@@ -92,27 +140,41 @@ final class HostSecurityGuard {
             DiagLogger.warn("SecurityChecker 不存在，跳过自毁校验修复", t);
             return;
         }
-        int hooked = 0;
+        int forced = 0;
+        int observed = 0;
         for (Method method : checker.getDeclaredMethods()) {
             if (!Modifier.isStatic(method.getModifiers())) continue;
             Class<?> returnType = method.getReturnType();
             if (returnType != boolean.class && returnType != Boolean.class) continue;
-            // 早期版本只挂无参判定；17.0.11.300 起判定方法普遍带了 Context / String 入参，
-            // 按「无参」筛会漏挂 → 自毁分支照旧触发。这里放宽到「任意参数、返回 boolean 的静态方法」，
-            // 全部替换为 false（= 未发现异常）。
-            if (method.getParameterCount() > 3) continue;
             try {
-                framework.hook(method)
-                        .setId("healthdetails:security:verdict")
-                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> Boolean.FALSE);
-                hooked++;
-                Log.i(DetailTrimModule.TAG, "security verdict neutralised: " + method.getName());
+                if (method.getParameterCount() == 0) {
+                    // 10.330 上验证过的形态：无参判定，true = 当前包不可信 → 恒 false。
+                    framework.hook(method)
+                            .setId("healthdetails:security:verdict")
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> Boolean.FALSE);
+                    forced++;
+                } else if (method.getParameterCount() <= 3) {
+                    // 带参判定**不改返回值，只记录**。语义极性未知：`b()` 是 true=异常，
+                    // 但同族里也有 `isXxxValid()` 这种 true=正常的。一律灌 false 反而可能
+                    // 把宿主推向自毁分支——宁可先拿到证据，再决定改哪个。
+                    framework.hook(method)
+                            .setId("healthdetails:security:observe")
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                Object verdict = chain.proceed();
+                                DiagLogger.info("判定观测：" + method.getName()
+                                        + " -> " + verdict);
+                                return verdict;
+                            });
+                    observed++;
+                }
             } catch (Throwable t) {
                 DiagLogger.warn("判定方法挂载失败: " + method.getName(), t);
             }
         }
-        DiagLogger.logAndRecord("SecurityChecker 自毁判定已接管（" + hooked + " 个方法）");
+        DiagLogger.logAndRecord("SecurityChecker 自毁判定已接管（强制 " + forced
+                + " 个 / 观测 " + observed + " 个）");
     }
 
     /** 兜底：仅拦截自毁路径上的进程退出调用。 */

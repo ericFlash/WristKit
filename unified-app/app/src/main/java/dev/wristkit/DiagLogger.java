@@ -33,7 +33,7 @@ public final class DiagLogger {
      * 且用手机上的文件管理器或数据线就能直接看到。
      */
     private static volatile File mirrorFile;
-    private static volatile boolean safeMode;
+    private static volatile boolean bootstrapTried;
     private static volatile String entryFramework = "Unknown";
 
     private DiagLogger() {}
@@ -117,6 +117,7 @@ public final class DiagLogger {
     }
 
     private static void appendLineLocked(String line) {
+        bootstrapMirror();
         byte[] bytes = (line + "\n").getBytes(StandardCharsets.UTF_8);
         File f = logFile;
         if (f != null) {
@@ -134,10 +135,52 @@ public final class DiagLogger {
         }
     }
 
-    /** 外部镜像日志的绝对路径，供诊断页/提示直接告诉用户去哪儿找。 */
+    /** 外部镜像日志的绝对路径，供诊断页直接告诉用户去哪儿找。 */
     public static String mirrorPath() {
         File m = mirrorFile;
         return m == null ? null : m.getAbsolutePath();
+    }
+
+    /**
+     * 用户自助停用开关。
+     *
+     * <p>内置补丁版一旦让宿主开不了机，用户既进不去腕刻界面、也没有 root 可以停用模块，
+     * 只能重装。所以在外部媒体目录放一个约定文件即可让模块整体不接管：
+     * {@code /sdcard/Android/media/com.huawei.health/wristkit/disable}（内容随意）。
+     * 用系统文件管理器新建一个空文件就行，删掉即恢复。
+     */
+    public static boolean isModuleDisabled() {
+        bootstrapMirror();
+        File m = mirrorFile;
+        if (m == null) return false;
+        try {
+            return new File(m.getParentFile(), "disable").exists();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * 在 {@code Application} 还不存在的阶段就把镜像日志打开。
+     *
+     * <p>模块加载（{@code LSPatchBridge#handleLoadPackage}）比 {@code Application.attach}
+     * 早得多；那一小段就崩的话，等 {@link #init} 再去开文件已经来不及。包名用隐藏 API
+     * {@code ActivityThread.currentPackageName()} 反射取（编译期不可见），目录与 NPatch
+     * 自己的日志同级，方便用户一次找全。
+     */
+    private static void bootstrapMirror() {
+        if (mirrorFile != null || bootstrapTried) return;
+        bootstrapTried = true;
+        try {
+            Object pkg = Class.forName("android.app.ActivityThread")
+                    .getMethod("currentPackageName").invoke(null);
+            if (!(pkg instanceof String) || ((String) pkg).isEmpty()) return;
+            File dir = new File(android.os.Environment.getExternalStorageDirectory(),
+                    "Android/media/" + pkg + "/wristkit");
+            if (!dir.isDirectory() && !dir.mkdirs()) return;
+            mirrorFile = new File(dir, "diagnostic.log");
+        } catch (Throwable ignored) {
+        }
     }
 
     public static synchronized String dumpMemoryBuffer() {
