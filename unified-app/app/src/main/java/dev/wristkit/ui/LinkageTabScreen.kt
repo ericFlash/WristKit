@@ -420,8 +420,11 @@ internal fun SuperIslandSourcesSubPage(
     var searchQuery by remember { mutableStateOf("") }
     var selectedFilter by remember { mutableIntStateOf(0) }
     val enabledMap = remember { mutableStateMapOf<String, Boolean>() }
+    var showAddSource by remember { mutableStateOf(false) }
+    // 手工添加/自动入册后要重算名单：remember 没有 key 就永远是首次那份快照。
+    var listRevision by remember { mutableIntStateOf(0) }
 
-    val allSources = remember {
+    val allSources = remember(listRevision) {
         val collator = Collator.getInstance(Locale.SIMPLIFIED_CHINESE)
         val list = SourceSettings.list(context).values.sortedWith { a, b ->
             collator.compare(a.title, b.title)
@@ -514,6 +517,20 @@ internal fun SuperIslandSourcesSubPage(
                             modifier = Modifier.weight(1f)
                         )
                     }
+                    Spacer(Modifier.height(10.dp))
+                    // 场景代发卡（京东/美团这类）没有通知、没有 SDK 标记，宿主里也扫不到；
+                    // 名单里没有的应用无法勾选，只能在这里手工指定。
+                    ActionButton(
+                        text = "添加来源应用",
+                        onClick = { showAddSource = true },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        text = "名单里找不到的场景代发来源（如某外卖、打车应用），点这里手工添加。",
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
                     if (filteredSources.size < allSources.size) {
                         Text(
                             text = "按钮作用于当前筛选出的 ${filteredSources.size} 个应用",
@@ -538,7 +555,7 @@ internal fun SuperIslandSourcesSubPage(
                         BasicComponent(
                             title = "暂无匹配应用",
                             summary = if (isColoros) {
-                                "请更换搜索关键词"
+                                "请更换搜索关键词，或用上方「添加来源应用」手工指定"
                             } else {
                                 "请更换搜索关键词或在上一页刷新系统超级岛名单"
                             }
@@ -563,6 +580,130 @@ internal fun SuperIslandSourcesSubPage(
                             )
                         }
                     }
+                }
+            }
+        }
+        if (showAddSource) {
+            AddSourceDialog(
+                existing = allSources.map { it.pkg }.toSet(),
+                onAdd = { pkg, label ->
+                    val ok = SourceSettings.addManualSource(context, pkg, label)
+                    if (ok) {
+                        enabledMap[pkg] = true
+                        listRevision++
+                        Toast.makeText(context, "已添加并勾选：$pkg", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(context, "包名格式不正确：$pkg", Toast.LENGTH_SHORT).show()
+                    }
+                    ok
+                },
+                onDismiss = { showAddSource = false }
+            )
+        }
+    }
+}
+
+/**
+ * 手工添加来源应用。
+ *
+ * <p>两条路：从已安装应用里挑（覆盖绝大多数场景），或直接输入包名
+ * （包可见性挡掉的应用走这条）。已在本地的应用不给重复添加。
+ */
+@Composable
+private fun AddSourceDialog(
+    existing: Set<String>,
+    onAdd: (String, String) -> Boolean,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var query by remember { mutableStateOf("") }
+    var manualPkg by remember { mutableStateOf("") }
+    var manualLabel by remember { mutableStateOf("") }
+    val apps = remember {
+        runCatching { SourceSettings.installedApps(context).toList() }.getOrDefault(emptyList())
+    }
+    val filtered = remember(apps, query) {
+        val q = query.trim().lowercase(Locale.ROOT)
+        if (q.isEmpty()) apps
+        else apps.filter {
+            it[1].lowercase(Locale.ROOT).contains(q) || it[0].lowercase(Locale.ROOT).contains(q)
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Card(Modifier.padding(20.dp).fillMaxWidth().height(560.dp)) {
+            Column(Modifier.fillMaxSize().padding(12.dp)) {
+                Text(text = "添加来源应用", style = MiuixTheme.textStyles.title3)
+                Text(
+                    text = "场景代发卡（京东/美团这类由系统流体云代发的应用）如果不在名单里，" +
+                        "在这里指定它的包名。",
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                )
+                Spacer(Modifier.height(8.dp))
+                TextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = "搜索应用名称或包名",
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                LazyColumn(Modifier.weight(1f)) {
+                    items(filtered.size) { index ->
+                        val (pkg, label) = filtered[index]
+                        val already = existing.contains(pkg)
+                        SuperSwitch(
+                            title = label,
+                            summary = if (already) "$pkg · 已在名单" else pkg,
+                            checked = already,
+                            enabled = !already,
+                            onCheckedChange = { if (!already) onAdd(pkg, label) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "找不到应用时直接输入包名",
+                    style = MiuixTheme.textStyles.subtitle,
+                    color = MiuixTheme.colorScheme.onSurface
+                )
+                Spacer(Modifier.height(6.dp))
+                TextField(
+                    value = manualPkg,
+                    onValueChange = { manualPkg = it },
+                    label = "包名，例如 com.jingdong.app.mall",
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(6.dp))
+                TextField(
+                    value = manualLabel,
+                    onValueChange = { manualLabel = it },
+                    label = "显示名（可留空）",
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    ActionButton(text = "关闭", onClick = onDismiss, modifier = Modifier.weight(1f))
+                    ActionButton(
+                        text = "添加",
+                        enabled = manualPkg.isNotBlank(),
+                        onClick = {
+                            if (onAdd(manualPkg.trim(), manualLabel.trim())) {
+                                manualPkg = ""
+                                manualLabel = ""
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
         }

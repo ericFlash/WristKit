@@ -670,6 +670,88 @@ public final class SourceSettings extends ContentProvider {
     }
 
     /**
+     * 手工添加一个来源应用：写进 OBSERVED 分组并直接勾选启用。
+     *
+     * <p>存在的理由是 ColorOS 的包可见性：宿主 {@code com.huawei.health} 的
+     * targetSdk 是 35，从宿主进程里枚举不到全部已安装应用，场景代发卡若还没出现
+     * 过一次，自动发现也就还没有它的痕迹。此时让用户直接指定包名是唯一出路。
+     *
+     * <p>与 {@link #markObservedLocal} 的区别是这里<b>不做</b>「必须已安装」和
+     * 「必须有官方模板」两道准入：手工添加是用户的明确意图，拦下来只会让人以为
+     * 按钮坏了。真正跑不起来的组合在实测里会表现为卡片不出现，比静默拒绝更好排查。
+     */
+    public static boolean addManualSource(Context context, String pkg, String label) {
+        if (context == null) return false;
+        String name = pkg == null ? "" : pkg.trim();
+        if (!validPackage(name)) return false;
+        try {
+            String text = label == null ? "" : label.trim();
+            if (text.isEmpty() || text.length() > 120) {
+                text = appLabel(context, name);
+                if (text == null || text.isEmpty() || text.equals(name)) text = name;
+            }
+            JSONObject group = readGroup(context, OBSERVED);
+            // 满员淘汰最旧，与 markObservedLocal 同策略。
+            while (group.length() >= 512 && !group.has(name)) {
+                group.remove(group.keys().next());
+            }
+            group.put(name, text);
+            prefs(context).edit()
+                    .putString("catalog." + OBSERVED, group.toString())
+                    // 手工添加的语义就是「我要转发它」，顺带勾上，省一次点击。
+                    .putBoolean(name, true)
+                    .apply();
+            publish(context);
+            android.util.Log.i("SourceSettings", "manual source added pkg=" + name + " label=" + text);
+            return true;
+        } catch (JSONException | RuntimeException error) {
+            android.util.Log.w("SourceSettings", "addManualSource failed", error);
+            return false;
+        }
+    }
+
+    /**
+     * 内置补丁版：直接消费宿主进程内暂存的场景代发发现。
+     *
+     * <p>宿主（{@code com.huawei.health:DaemonService}）在 {@code
+     * XiaomiLiveRelay#markObserved} 里把 {@code {pkg:label}} 写进
+     * {@code SharedPreferences("wristkit_pending")}。外置版的交接靠
+     * {@code ACTION_PULL} 有序广播，但内置补丁版不合并模块清单，
+     * {@link ObservedReceiver} 根本不存在，那份暂存就一直没人读——这正是
+     * 「场景代发来源需手工添加」的根因。
+     *
+     * <p>内置版里界面和转发都在同一个 APK、同一个 UID 下，直接读盘即可，不需要 IPC。
+     * 因此这里的修复不是「给用户一个输入框」，而是让自动发现重新闭合。
+     *
+     * @return 新入册的应用数（0 表示没有新发现，不代表失败）。
+     */
+    public static int consumePendingObserved(Context context) {
+        if (context == null) return 0;
+        try {
+            String raw = context.getSharedPreferences("wristkit_pending", Context.MODE_PRIVATE)
+                    .getString("observed", null);
+            if (raw == null || raw.isEmpty()) return 0;
+            JSONObject map = new JSONObject(raw);
+            Map<String, Source> known = list(context);
+            int added = 0;
+            java.util.Iterator<String> keys = map.keys();
+            while (keys.hasNext()) {
+                String pkg = keys.next();
+                if (known.containsKey(pkg)) continue;
+                markObservedLocal(context, pkg, map.optString(pkg), null);
+                if (list(context).containsKey(pkg)) added++;
+            }
+            if (added > 0) {
+                android.util.Log.i("SourceSettings", "pending observed consumed +" + added);
+            }
+            return added;
+        } catch (JSONException | RuntimeException error) {
+            android.util.Log.w("SourceSettings", "consumePendingObserved failed", error);
+            return 0;
+        }
+    }
+
+    /**
      * 默认挂载的应用：首次安装/清空配置后预勾选，用户可随时关闭。
      *
      * <p>覆盖最常用的实况场景——时钟计时器、外卖配送（京东/美团/饿了么）、打车导航。
@@ -1134,6 +1216,60 @@ public final class SourceSettings extends ContentProvider {
 
     private static boolean validPackage(String name) {
         return name != null && name.length() <= 180 && name.matches("[A-Za-z][A-Za-z0-9_.]+");
+    }
+
+    /** 读应用显示名；包可见性受限或未安装时退回包名（调用方负责再兜底）。 */
+    private static String appLabel(Context context, String pkg) {
+        try {
+            android.content.pm.PackageManager pm = context.getPackageManager();
+            CharSequence label = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0));
+            return label == null ? "" : label.toString();
+        } catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException error) {
+            return "";
+        }
+    }
+
+    /**
+     * 已安装应用清单（供「手工添加来源」选择器用）。
+     *
+     * <p>ColorOS 的包可见性会挡掉一部分应用，所以这里用三条互补的查询凑名单：
+     * 桌面图标查询、{@code QUERY_ALL_PACKAGES} 若被授予则全量，最后再并上
+     * {@link #list} 已知来源。查不到的应用仍可手工输入包名。
+     *
+     * @return 按显示名排序的 {@code pkg → label} 列表。
+     */
+    public static java.util.List<String[]> installedApps(Context context) {
+        java.util.List<String[]> out = new java.util.ArrayList<>();
+        if (context == null) return out;
+        java.util.LinkedHashMap<String, String> found = new java.util.LinkedHashMap<>();
+        try {
+            android.content.pm.PackageManager pm = context.getPackageManager();
+            for (android.content.pm.ResolveInfo ri : pm.queryIntentActivities(
+                    new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)) {
+                if (ri.activityInfo == null || ri.activityInfo.applicationInfo == null) continue;
+                String pkg = ri.activityInfo.packageName;
+                if (pkg == null || found.containsKey(pkg)) continue;
+                String label = appLabel(context, pkg);
+                found.put(pkg, label.isEmpty() ? pkg : label);
+            }
+            for (android.content.pm.PackageInfo pi : pm.getInstalledPackages(0)) {
+                if (pi.packageName == null || found.containsKey(pi.packageName)) continue;
+                String label = appLabel(context, pi.packageName);
+                // 无桌面图标且读不到名字的多是系统服务进程，不进候选名单。
+                if (label.isEmpty()) continue;
+                found.put(pi.packageName, label);
+            }
+        } catch (RuntimeException ignored) {
+            // 查询受限时用已知来源兜底。
+        }
+        for (Source src : list(context).values()) {
+            found.putIfAbsent(src.pkg, src.title);
+        }
+        for (Map.Entry<String, String> entry : found.entrySet()) {
+            out.add(new String[]{entry.getKey(), entry.getValue()});
+        }
+        out.sort((a, b) -> a[1].compareToIgnoreCase(b[1]));
+        return out;
     }
 
     /** 包名是否真实安装在系统上（防伪造来源污染名单）。 */
