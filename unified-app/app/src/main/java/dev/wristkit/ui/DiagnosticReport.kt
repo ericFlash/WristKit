@@ -257,7 +257,15 @@ private fun formatReportWithSettings(
                 sdk < 33 -> "需要 Android 13 或以上。"
                 !state.healthNotificationListenerEnabled -> "华为运动健康缺少通知使用权。"
                 !daemonRunning -> "运动健康 DaemonService 当前未运行，检查通知使用权并重启运动健康。"
+                // 版本适配类失败优先报：这是唯一会随宿主发版失效的环节，
+                // 含糊地说「初始化失败」会让人一直怀疑通知使用权。
+                has("LIVE_HANDLER_MISSING") ->
+                    "宿主版本未适配（内部转发句柄 不存在）。当前宿主 ${state.hostVersionName}，需更新腕刻。"
+                has("LIVE_LISTENER_MISSING") ->
+                    "宿主版本未适配（通知监听类 不存在）。当前宿主 ${state.hostVersionName}，需更新腕刻。"
                 has("LIVE_HOOK_FAILED") -> "实况窗桥接初始化失败。查看异常位置。"
+                !has("LIVE_SETTINGS_LOCAL") && !has("LIVE_SETTINGS_PUSHED") && !has("LIVE_SETTINGS_CACHED") ->
+                    "读不到腕刻配置，实况来源无法判定。在腕刻里改一次开关后重试。"
                 else -> latestDiagnosticStage(current, liveStages,
                     if (has("LIVE_LISTENER_CONNECTED")) "通知监听已连接，当前窗口未观察到可转发事件。"
                     else "尚无通知监听已连接证据。")

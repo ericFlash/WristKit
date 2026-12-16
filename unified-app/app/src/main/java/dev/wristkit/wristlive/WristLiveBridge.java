@@ -77,8 +77,23 @@ public final class WristLiveBridge extends XposedModule {
     }
 
     private void installDaemonRelay(ClassLoader loader) throws ReflectiveOperationException {
-        Class<?> listener = Class.forName("com.huawei.bone.ui.setting.NotificationPushListener", false, loader);
-        Class<?> handler = Class.forName("crt", false, loader);
+        Class<?> listener;
+        try {
+            listener = Class.forName("com.huawei.bone.ui.setting.NotificationPushListener", false, loader);
+        } catch (ClassNotFoundException missing) {
+            // 宿主改了通知监听类名（大版本重构）。单独记码，诊断报告才能说清是
+            // 「版本没适配」而不是含糊的「桥接初始化失败」。
+            LinkageDiagnostics.mark("LIVE_LISTENER_MISSING");
+            throw missing;
+        }
+        Class<?> handler;
+        try {
+            // 混淆名，随宿主每次发版都可能变。这是整条实况链路唯一的版本硬依赖。
+            handler = Class.forName("crt", false, loader);
+        } catch (ClassNotFoundException missing) {
+            LinkageDiagnostics.mark("LIVE_HANDLER_MISSING");
+            throw missing;
+        }
         Object liveHandler = handler.getDeclaredConstructor().newInstance();
         Method forward = handler.getDeclaredMethod("b", StatusBarNotification.class);
         relay = new XiaomiLiveRelay(liveHandler, forward);
