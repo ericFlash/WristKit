@@ -940,7 +940,12 @@ object ConfigStore {
     suspend fun load(context: Context): UnifiedConfigState = withContext(Dispatchers.IO) {
         // 先拉宿主暂存的「场景代发来源发现」：ColorOS 禁止宿主冷启动本模块进程，
         // 入册数据在宿主侧等着，用户打开界面这一刻才能交接（见 ObservedReceiver）。
-        pullPendingObserved(context)
+        //
+        // 内置补丁版跳过：ObservedReceiver 是模块 APK 清单里的静态接收器，而补丁框架
+        // 只注入 dex/assets、不合并清单，所以它根本不存在，这里只会白等满 1200ms。
+        // 代价是「场景代发来源」（京东/美团/饿了么这类无 SDK 标记、数据经
+        // com.coloros.sceneservice 代发的应用）在内置版里无法自动入册，用户需手工添加。
+        if (context.packageName != HOST_PKG) pullPendingObserved(context)
         if (context.packageName == HOST_PKG) {
             return@withContext loadInProcess(context)
         }
