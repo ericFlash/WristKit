@@ -134,7 +134,7 @@ internal fun formatDiagnosticReport(
     now: Long
 ): String {
     return formatReportWithSettings(
-        state, snapshot, now,
+        context, state, snapshot, now,
         supported = Source.isSupportedPhone(),
         // 内置补丁版（inProcessMode）同样是在宿主进程内跑完整链路，配置读写与开关
         // 都走宿主自己的 SharedPreferences，所以不能再整体当成「关闭」。
@@ -149,6 +149,7 @@ internal fun formatDiagnosticReport(
 }
 
 private fun formatReportWithSettings(
+    context: android.content.Context,
     state: UnifiedConfigState,
     snapshot: DiagnosticSnapshot,
     now: Long,
@@ -293,6 +294,20 @@ private fun formatReportWithSettings(
     appendLine("精简=$trimEnabled 已有规则配置=${state.trimConfigExists} 已有内页配置=${state.detailPrefsExists}")
     appendLine("联动=$linkageEnabled 时钟=$clockEnabled 日历=$calendarEnabled 勿扰=$dndEnabled 实况窗=$liveEnabled")
     appendLine("运动健康通知使用权=${state.healthNotificationListenerEnabled} 助手勿扰权限=${state.dndPolicyGranted}")
+    // 来源名单快照：手工添加是否真的落盘、自动发现有没有闭合，一眼可查。
+    // 只列包名（不含应用名）避免报告过长，够定位就行。
+    appendLine("【来源名单】" + runCatching {
+        val all = dev.wristkit.wristlive.SourceSettings.list(context)
+        val enabled = all.keys.filter { dev.wristkit.wristlive.SourceSettings.enabled(context, it) }
+        "共 ${all.size} 个 · 已勾选 ${enabled.size} 个 · 全部应用模式=${dev.wristkit.wristlive.SourceSettings.isSyncAllFocus(context)}" +
+            "\n  已勾选 · " + enabled.sorted().joinToString().ifBlank { "无" } +
+            "\n  未勾选 · " + all.keys.filter { it !in enabled }.sorted().joinToString().ifBlank { "无" }
+    }.getOrElse { "读取失败（${it.javaClass.simpleName}）" })
+    appendLine("【场景代发暂存】" + runCatching {
+        val raw = context.getSharedPreferences("wristkit_pending", android.content.Context.MODE_PRIVATE)
+            .getString("observed", null)
+        if (raw.isNullOrEmpty()) "暂无（宿主还没学到任何场景代发来源）" else raw
+    }.getOrElse { "读取失败（${it.javaClass.simpleName}）" })
     for ((label, switches) in listOf("界面" to state.layoutSwitches, "运动" to state.sportItems, "内页" to state.detailSwitches)) {
         appendLine("$label 开启项 · " + switches.filterValues { it }.keys.sorted()
             .filter { it.matches(Regex("""[A-Za-z0-9_.-]{1,100}""")) }.joinToString().ifBlank { "无" })
