@@ -146,9 +146,9 @@
 本文对应的模块版本：`dist/wristkit-embedded-module.apk`
 
 ```
-大小 3,012,097 B
-SHA256 ADED226E49787C8E5F6847BF7C36654C56E89751BD1928AED1C2B970260EA8A1
-来源 CI run #16 (51493113259) · head 49175d1
+大小 3,028,481 B
+SHA256 7F55462927CC1EE51A99CA2DEE0D59DE3CE62CC9BBEECACED730FB5440908A86
+来源 CI run #17 (51520253797) · head ac81d56
 ```
 
 这个哈希只能证明你手上的包和本文写的那次构建是同一份；它不决定功能是否可用——**能装进 NPatch Manager 并成功打出运动健康，才说明包没坏**。后续每次重新构建哈希都会变。

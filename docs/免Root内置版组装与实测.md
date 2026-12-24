@@ -15,9 +15,9 @@
 | 华为运动健康官方 APK | 从手机现有安装提取，或 apkmirror 等站点按**当前已装版本**下载 |
 | NPatch Manager | https://github.com/7723mod/NPatch/releases → **必须 v1.1.0**（`manager-v1.1.0-857-release.apk`） |
 
-> 本文与产物对应关系：大小 3,012,097 B，SHA256
-> `ADED226E49787C8E5F6847BF7C36654C56E89751BD1928AED1C2B970260EA8A1`，
-> 来源 CI run #16（`51493113259`），head `49175d1`。哈希只用于确认手上的包和本文同批。
+> 本文与产物对应关系：大小 3,028,481 B，SHA256
+> `7F55462927CC1EE51A99CA2DEE0D59DE3CE62CC9BBEECACED730FB5440908A86`，
+> 来源 CI run #17（`51520253797`），head `ac81d56`。哈希只用于确认手上的包和本文同批。
 
 NPatch 版本不能随便挑：设备是 Android 17（SDK 37）时只有 v1.1.0 修完 `Writable dex file is not allowed`
 和 ColorOS 17 的补丁问题；v1.0.6 及更早的 Manager **必须先卸载再装新版**（官方升级须知）。
