@@ -49,8 +49,14 @@ public final class UpkProfileScanner {
     private static final String KEY_PROFILES = "profiles";
     private static final String KEY_FINGERPRINT = "fingerprint";
     private static final String KEY_SCANNED_AT = "scannedAt";
+    private static final String KEY_STORE_DIR = "storeDir";
     /** 扫描节流：文件指纹未变时至少间隔 6 小时。 */
     private static final long RESCAN_INTERVAL = 6L * 3600_000L;
+    /** 单次 su 脚本的输出分段标记（纯文本头，upk 二进制之前）。 */
+    private static final String HEADER_STORE = "@@@WKSTORE:";
+    private static final String HEADER_FP = "@@@WKFP:";
+    private static final String HEADER_SKIP = "@@@WKSKIP";
+    private static final String HEADER_UPKS = "@@@WKUPKS";
 
     /** 槽位绑定：attr（value/percent/shown/src）= {{field}}。 */
     private static final Pattern BIND = Pattern.compile(
@@ -67,32 +73,49 @@ public final class UpkProfileScanner {
             Log.i(TAG, "scanIfNeeded enter");
             android.content.SharedPreferences prefs =
                     context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-            String storeDir = resolveStoreDir();
-            if (storeDir == null) {
+            long last = prefs.getLong(KEY_SCANNED_AT, 0L);
+            String saved = prefs.getString(KEY_FINGERPRINT, null);
+            // 只把格式合法的历史指纹传给脚本比较；非法/缺失按“必须重扫”处理。
+            String savedFp = saved != null && saved.matches("[0-9a-f]{32}") ? saved : "";
+            boolean due = savedFp.isEmpty()
+                    || System.currentTimeMillis() - last >= RESCAN_INTERVAL;
+            Probe probe = probe(prefs.getString(KEY_STORE_DIR, null), savedFp, due);
+            if (probe.storeDir == null) {
                 Log.i(TAG, "no reachable store dir (root denied or namespace blocked)");
                 return;
             }
-            String fingerprint = readFingerprint(storeDir);
-            if (fingerprint == null) {
-                Log.i(TAG, "fingerprint unavailable");
+            if (!probe.storeDir.equals(prefs.getString(KEY_STORE_DIR, null))) {
+                prefs.edit().putString(KEY_STORE_DIR, probe.storeDir).apply();
+            }
+            if (probe.skipped) {
+                Log.i(TAG, "fingerprint unchanged ("
+                        + probe.fingerprint.substring(0, Math.min(8, probe.fingerprint.length()))
+                        + "), skip rebuild");
                 return;
             }
-            long last = prefs.getLong(KEY_SCANNED_AT, 0L);
-            String saved = prefs.getString(KEY_FINGERPRINT, null);
-            boolean same = fingerprint.equals(saved);
-            if (same && System.currentTimeMillis() - last < RESCAN_INTERVAL) return;
-            String json = scan(fingerprint, storeDir);
-            if (json == null) return;
-            prefs.edit()
-                    .putString(KEY_PROFILES, json)
-                    .putString(KEY_FINGERPRINT, fingerprint)
-                    .putLong(KEY_SCANNED_AT, System.currentTimeMillis())
-                    .apply();
-            Log.i(TAG, "profiles rebuilt fingerprint=" + fingerprint.substring(0, 8)
-                    + " cards=" + json.split("\"t\":").length);
+            if (probe.profiles == null) return;
+            android.content.SharedPreferences.Editor editor = prefs.edit()
+                    .putString(KEY_PROFILES, probe.profiles)
+                    .putLong(KEY_SCANNED_AT, System.currentTimeMillis());
+            if (!probe.fingerprint.isEmpty()) {
+                editor.putString(KEY_FINGERPRINT, probe.fingerprint);
+            }
+            editor.apply();
+            Log.i(TAG, "profiles rebuilt fingerprint="
+                    + probe.fingerprint.substring(0, Math.min(8, probe.fingerprint.length()))
+                    + " cards=" + probe.cards);
         } catch (Throwable error) {
             Log.w(TAG, "scan failed", error);
         }
+    }
+
+    /** 一次 su 调用的结果：命中目录、清单指纹、是否跳过、以及变化时重建的档案。 */
+    private static final class Probe {
+        String storeDir;
+        String fingerprint = "";
+        boolean skipped;
+        String profiles;
+        int cards;
     }
 
     /** 当前档案 JSON（无则 null）。 */
@@ -107,76 +130,66 @@ public final class UpkProfileScanner {
 
     // ---------------------------------------------------------------- 存储
 
-    /** 逐个探测候选目录，返回第一个可枚举者；全部不可达返回 null。 */
-    private static String resolveStoreDir() {
-        for (String candidate : STORE_CANDIDATES) {
-            String out = suOut("ls " + candidate);
-            if (out != null && !out.isEmpty()) {
-                Log.i(TAG, "store dir reachable: " + candidate);
-                return candidate;
-            }
-        }
-        return null;
-    }
-
-    /** 执行一条 su 命令，成功返回 stdout，失败返回 null。 */
-    private static String suOut(String command) {
-        Process process = null;
-        try {
-            process = new ProcessBuilder("su", "-c", command)
-                    .redirectErrorStream(true).start();
-            String out = readAll(process.getInputStream());
-            process.waitFor();
-            if (process.exitValue() != 0) {
-                Log.w(TAG, "su exit=" + process.exitValue() + " cmd=" + command
-                        + " out=" + out.substring(0, Math.min(out.length(), 160)));
-                return null;
-            }
-            return out;
-        } catch (Throwable error) {
-            Log.w(TAG, "su failed cmd=" + command + " err=" + error);
-            return null;
-        } finally {
-            if (process != null) process.destroy();
-        }
-    }
-
-    /** 读取 store 文件清单指纹（su ls -l 输出整体 hash）。 */
-    private static String readFingerprint(String storeDir) {
-        String out = suOut("ls -l " + storeDir);
-        if (out == null || out.isEmpty()) return null;
-        try {
-            java.security.MessageDigest digest =
-                    java.security.MessageDigest.getInstance("MD5");
-            byte[] hash = digest.digest(out.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            StringBuilder hex = new StringBuilder();
-            for (byte b : hash) hex.append(String.format(Locale.ROOT, "%02x", b));
-            return hex.toString();
-        } catch (Throwable error) {
-            Log.w(TAG, "fingerprint failed: " + error);
-            return null;
-        }
-    }
-
-    /** root 全量拉取 store 的 upk：find 枚举 + cat 逐个输出（@@@UPKFILE: 分隔）。
-     *  不用 tar：su 环境里 tar 的目录递归行为不可靠（实测目录内 upk 丢失）。 */
     private static final String MARK = "@@@UPKFILE:";
 
-    private static String scan(String fingerprint, String storeDir) {
+    /**
+     * 一次 su 调用完成整条扫描链路：按缓存目录优先探测可用 store、算文件清单
+     * 指纹；只有指纹变化或节流到期时，才在同一个 shell 脚本里继续
+     * {@code find+cat} 拉取全部 upk。原来「逐个候选目录 ls」+「ls -l 取指纹」
+     * +「全量拉取」要起多次 su 进程，现在稳定路径（未变化）只起 1 次。
+     * 不用 tar：su 环境里 tar 的目录递归行为不可靠（实测目录内 upk 丢失）。
+     */
+    private static Probe probe(String cachedDir, String savedFp, boolean due) {
+        Probe result = new Probe();
         Process process = null;
         try {
-            process = new ProcessBuilder("su", "-c",
-                    "cd " + storeDir + " && find . -type f -name '*.upk' | sort"
-                            + " | while read f; do echo \"@@@UPKFILE:$f\"; cat \"$f\"; done")
-                    .redirectErrorStream(false).start();
+            String script = buildProbeScript(cachedDir, savedFp, due);
+            process = new ProcessBuilder("su", "-c", script)
+                    .redirectErrorStream(true).start();
             byte[] all = readAllBytes(process.getInputStream());
             process.waitFor();
+            java.nio.charset.Charset utf8 = java.nio.charset.StandardCharsets.UTF_8;
+            byte[] storeMark = HEADER_STORE.getBytes(utf8);
+            int storeAt = indexOf(all, storeMark, 0);
+            if (storeAt < 0) {
+                String raw = new String(all, utf8).trim();
+                Log.w(TAG, "su probe exit=" + process.exitValue() + " out="
+                        + raw.substring(0, Math.min(raw.length(), 160)));
+                return result;
+            }
+            int storeEnd = lineEnd(all, storeAt);
+            result.storeDir = new String(all, storeAt + storeMark.length,
+                    storeEnd - storeAt - storeMark.length, utf8).trim();
+            if (result.storeDir.isEmpty()) {
+                result.storeDir = null;
+                return result;
+            }
+            int pos = storeEnd < all.length ? storeEnd + 1 : all.length;
+            byte[] fpMark = HEADER_FP.getBytes(utf8);
+            if (!startsWith(all, pos, fpMark)) {
+                Log.w(TAG, "unexpected su probe header");
+                return result;
+            }
+            int fpEnd = lineEnd(all, pos);
+            String fp = new String(all, pos + fpMark.length, fpEnd - pos - fpMark.length, utf8).trim();
+            if (fp.matches("[0-9a-f]{32}")) result.fingerprint = fp;
+            pos = fpEnd < all.length ? fpEnd + 1 : all.length;
+            if (startsWith(all, pos, HEADER_SKIP.getBytes(utf8))) {
+                result.skipped = true;
+                return result;
+            }
+            if (!startsWith(all, pos, HEADER_UPKS.getBytes(utf8))) {
+                Log.w(TAG, "unexpected su probe section");
+                return result;
+            }
+            int dataStart = lineEnd(all, pos);
+            if (dataStart < all.length) dataStart++;
+
             Map<String, String[]> profiles = new TreeMap<>();
             Map<String, String> identity = new TreeMap<>();
             int total = 0;
-            int cursor = 0;
-            List<Integer> marks = new ArrayList<>();
-            byte[] markBytes = MARK.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            int cursor = dataStart;
+            byte[] markBytes = MARK.getBytes(utf8);
             while (cursor < all.length - markBytes.length) {
                 int hit = indexOf(all, markBytes, cursor);
                 if (hit < 0) break;
@@ -184,13 +197,13 @@ public final class UpkProfileScanner {
                 int lineEnd = nameStart;
                 while (lineEnd < all.length && all[lineEnd] != '\n') lineEnd++;
                 int contentStart = lineEnd + 1;
+                if (contentStart > all.length) break;
                 int next = indexOf(all, markBytes, contentStart);
                 int contentEnd = next < 0 ? all.length : next;
                 byte[] upk = java.util.Arrays.copyOfRange(all, contentStart, contentEnd);
                 parseUpk(upk, profiles, identity);
                 total++;
                 cursor = contentEnd;
-                marks.add(hit);
             }
             Log.i(TAG, "upk fetched=" + total + " parsed ok=" + profiles.size()
                     + " exit=" + process.exitValue());
@@ -205,15 +218,74 @@ public final class UpkProfileScanner {
                 card.put("p", p[2]);
                 root.put(sid, card);
             }
-            String json = root.toString();
-            Log.i(TAG, "scanned cards=" + profiles.size() + " fp=" + fingerprint.substring(0, 8));
-            return profiles.isEmpty() ? null : json;
+            result.cards = profiles.size();
+            Log.i(TAG, "scanned cards=" + profiles.size() + " fp="
+                    + result.fingerprint.substring(0, Math.min(8, result.fingerprint.length())));
+            if (!profiles.isEmpty()) result.profiles = root.toString();
+            return result;
         } catch (Throwable error) {
             Log.w(TAG, "scan failed: " + error);
-            return null;
+            return result;
         } finally {
             if (process != null) process.destroy();
         }
+    }
+
+    /**
+     * 拼单次 su 脚本：
+     * 1) 按「上次命中目录优先，其余候选兜底」依次 {@code ls -l}，第一个非空者胜出；
+     * 2) 用 md5sum 算清单指纹（失败时 fp 为空，退化为每次都全量重扫，仍只需一次 su）；
+     * 3) 指纹等于 savedFp 且未到节流期 → 输出 SKIP 直接结束；
+     * 4) 否则 find 枚举 + cat 逐个输出（@@@UPKFILE: 分隔），由 Java 解析。
+     */
+    private static String buildProbeScript(String cachedDir, String savedFp, boolean due) {
+        List<String> dirs = new ArrayList<>();
+        if (cachedDir != null) {
+            for (String candidate : STORE_CANDIDATES) {
+                if (candidate.equals(cachedDir)) {
+                    dirs.add(candidate);
+                    break;
+                }
+            }
+        }
+        for (String candidate : STORE_CANDIDATES) {
+            if (!dirs.contains(candidate)) dirs.add(candidate);
+        }
+        StringBuilder sh = new StringBuilder();
+        sh.append("store=''");
+        sh.append("; for d in");
+        for (String d : dirs) sh.append(' ').append(shellQuote(d));
+        sh.append("; do list=$(ls -l \"$d\" 2>/dev/null);");
+        sh.append(" if [ -n \"$list\" ]; then store=\"$d\"; break; fi; done");
+        sh.append("; if [ -z \"$store\" ]; then echo '").append(HEADER_STORE).append("'; exit 0; fi");
+        sh.append("; echo \"").append(HEADER_STORE).append("$store\"");
+        sh.append("; fp=$(printf '%s\\n' \"$list\" | md5sum 2>/dev/null | cut -d' ' -f1)");
+        sh.append("; echo \"").append(HEADER_FP).append("$fp\"");
+        sh.append("; if [ \"$fp\" = '").append(savedFp).append("' ] && [ '")
+                .append(due ? "1" : "0").append("' = '0' ]; then echo '")
+                .append(HEADER_SKIP).append("'; exit 0; fi");
+        sh.append("; echo '").append(HEADER_UPKS).append("'");
+        sh.append("; { cd \"$store\" && find . -type f -name '*.upk' 2>/dev/null | sort");
+        sh.append(" | while read f; do echo \"").append(MARK).append("$f\"; cat \"$f\" 2>/dev/null; done; } 2>/dev/null");
+        return sh.toString();
+    }
+
+    private static String shellQuote(String s) {
+        return "'" + s.replace("'", "'\\''") + "'";
+    }
+
+    private static int lineEnd(byte[] data, int from) {
+        int i = from;
+        while (i < data.length && data[i] != '\n') i++;
+        return i;
+    }
+
+    private static boolean startsWith(byte[] data, int offset, byte[] prefix) {
+        if (offset < 0 || offset + prefix.length > data.length) return false;
+        for (int i = 0; i < prefix.length; i++) {
+            if (data[offset + i] != prefix[i]) return false;
+        }
+        return true;
     }
 
     private static byte[] readAllBytes(InputStream in) throws Exception {
