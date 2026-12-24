@@ -159,37 +159,6 @@ NPatch 的界面里**没有任何一个叫「选择 APK」的首页按钮**，�
 
 **闪退**：腕刻内置了 `HostSecurityGuard`（拦签名自校验 + 拦 `System.exit`）和 `HmsLiteLoginGuard`（绕开 HMS Core 6003）。若仍闪退，把签名绕过等级从 2 提到 Manager 能给的最高，或改用 Local 模式（`--manager`，签名绕过可到 4/5）再试。
 
-### 闪退时先拿日志，再决定要不要重打
-
-内置版从 2026-12-16 的构建起，会把诊断日志同时写到两个地方。宿主的
-`no_backup` 目录要 root 或 adb 才读得到，所以另写一份到外部媒体目录：
-
-```
-/sdcard/Android/media/com.huawei.health/wristkit/diagnostic.log
-```
-
-这个文件**不需要任何权限**，用手机自带的文件管理器（或数据线）就能直接打开。
-同一目录下还有 NPatch 自己的 `../npatch/log/日期.log`（只含 NPatch 前缀的日志）。
-
-日志里有这些行，闪退报障时把它们一起发出来：
-
-| 日志行 | 说明 |
-| --- | --- |
-| `Entry framework: Legacy XposedBridge embedded (NPatch)` | 模块确实加载了，且认出了框架 |
-| `bridge enter pkg=... proc=...` | 每个进程进入模块的第一行 |
-| `宿主版本：17.0.11.300 (1700011300)` / `宿主签名摘要：...` | 实际在跑的宿主是哪个包 |
-| `[CRASH] Uncaught in ...` | 未捕获异常堆栈（有这行说明是宿主自己抛的） |
-| `进程退出调用：... by ...` | 谁在调 `System.exit`，后面带 `[已拦截]` 表示腕刻吞掉了 |
-| `判定观测：b -> true/false` | 签名自校验判定的真实返回值 |
-
-### 自救：不想删包、也不想 root
-
-在 `Android/media/com.huawei.health/wristkit/` 下**新建一个名为 `disable` 的空文件**
-（用文件管理器新建文本文件、改名即可，内容无所谓）。模块下次加载时看到它就直接
-退出、完全不接管宿主；删掉该文件即恢复。这是内置版把宿主搞到开不了机时，
-唯一不需要 root、也不需要重装包的退路。
-
-
 ---
 
 ## 六、已知限制（如实说明，不隐瞒）
